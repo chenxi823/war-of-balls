@@ -19,9 +19,10 @@ namespace Tide
             CheckShield();
             CheckWalls();
             CheckCore();
+            CheckDeathrattle();
             CheckSlots();
             PinTable.CheckGrowth();
-            Debug.Log("TideChecks: territory, recapture, orb exchanges, interception and shields OK");
+            Debug.Log("TideChecks: territory, recapture, orb exchanges, deathrattles, interception and shields OK");
         }
 
         static void Require(bool ok, string message)
@@ -174,6 +175,66 @@ namespace Tide
             Require(!target.alive, "A direct pellet hit must destroy the exposed core");
         }
 
+        static void CheckDeathrattle()
+        {
+            // Put one marble in the ×8 pipe, one on the table and leave one
+            // in the starting queue. The sum must survive both former clamps.
+            var table = new PinTable(1);
+            var match = new Battle(1) { commander = 0, aimPoint = Center };
+            table.Redeem = match.Redeem;
+            match.Killed = table.Kill;
+            table.Step(Dt / 2);
+            table.balls[0].p = PinTable.Slots[0].mouth;
+            table.balls[0].v = Vector2.zero;
+            table.Step(Dt / 2);
+            for (int i = 0; i < 84 && !table.balls.Exists(m => m.team == 0); ++i) table.Step(Dt / 2);
+            var live = table.balls.Find(m => m.team == 0);
+            var other = table.balls.Find(m => m.team == 1);
+            Require(live != null && other != null && table.pipes.Exists(p => p.team == 0 && p.value == 128),
+                "Deathrattle fixture did not reach the return pipe");
+            live.value = 1L << 36;
+            double total = live.value + 128 + 16;
+            var home = match.bases[0];
+            home.hp = home.shield = 0;
+            match.Step(Dt);
+            Require(!table.balls.Exists(m => m.team == 0) && !table.pipes.Exists(p => p.team == 0) &&
+                    table.balls.Contains(other), "Elimination must clear only the fallen team's marbles immediately");
+            Require(match.shots.Count == 1 && match.shots[0].skill == Skill.Orb &&
+                    match.shots[0].team == 0 && match.shots[0].p == home.p, "Deathrattle must spawn at the core");
+            var orb = match.shots[0];
+            Equal(orb.energy, total, "Uncapped deathrattle");
+            Equal(orb.radius, Battle.OrbRadius(total), "Deathrattle radius");
+            table.Kill(0);
+            table.Bonus(0);
+            for (int i = 0; i < 240; ++i)
+            {
+                table.Step(Dt / 2);
+                Require(!table.balls.Exists(m => m.team == 0), "Eliminated marble relaunched");
+            }
+            Equal(home.totals[(int)Skill.Orb], total, "Duplicate deathrattle");
+
+            // Simultaneous deaths before the first launch still settle each
+            // queue independently. Sample all quadrants, including wall shots.
+            int quadrants = 0;
+            for (int seed = 1; seed <= 3; seed++)
+            {
+                table = new PinTable(seed);
+                match = new Battle(seed) { commander = 0, aimPoint = Center };
+                match.Killed = table.Kill;
+                table.Redeem = match.Redeem;
+                for (int i = 0; i < 3; i++) match.bases[i].hp = match.bases[i].shield = 0;
+                match.Step(Dt);
+                Require(match.shots.Count == 3 && match.winner == 3, "Missing simultaneous deathrattle");
+                foreach (var s in match.shots)
+                {
+                    Equal(s.energy, 48, "Small deathrattle");
+                    Equal(s.dir.sqrMagnitude, 1, "Deathrattle direction");
+                    quadrants |= 1 << ((s.dir.x < 0 ? 1 : 0) + (s.dir.y < 0 ? 2 : 0));
+                }
+            }
+            Require(quadrants == 15, "Deathrattles must allow all four launch quadrants");
+        }
+
         static void CheckSlots()
         {
             var slots = PinTable.Slots;
@@ -219,6 +280,9 @@ namespace Tide
             control = new Battle(14);
             victim = match.bases[1];
             victim.shield = control.bases[1].shield = 19.97e6;
+            // Start at the equilibrium rim for this partial shield.
+            victim.rimRadius = control.bases[1].rimRadius = (30f + 21f *
+                Mathf.Sqrt((float)(victim.shield / match.bases[0].shield))) / 480f;
             Array.Fill(match.cells, 1u);
             orb = Fire(match, 0, Skill.Orb, 35e6, victim.p, Vector2.right);
             orb.p.x -= victim.MuzzleRadius + orb.radius + .001f;

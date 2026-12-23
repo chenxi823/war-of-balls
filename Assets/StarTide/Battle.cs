@@ -10,7 +10,7 @@ namespace Tide
         public Vector2 p, dir;
         internal Vector2? defenseAim;
         internal int defenseCell = -1;
-        public double shield = 25e6, ammo = 500000, hp = 20e6;
+        public double shield = Balance.StartingShield, ammo = 500000, hp = 20e6;
         public bool alive = true;
         public float deathTime;
         public double[] totals = new double[5];
@@ -74,7 +74,8 @@ namespace Tide
     [Serializable]
     public sealed class Balance
     {
-        public double shield = 25000000, ammo = 500000;
+        internal const double StartingShield = 125e6;
+        public double shield = StartingShield, ammo = 500000;
         public float overtime = 1190, limit = 1480;
         public float bonusPeriod = 205;
         public static Balance Load()
@@ -94,7 +95,7 @@ namespace Tide
         // 18 individually simulated rounds per real second at default speed.
         internal const float GunRate = 36f, GunRadius = .00175f;
         internal const float SnipeSpeed = .975f;
-        const float GhostGrace = 10f;
+        const float PostWinFireTime = 10f;
         readonly Balance tuning;
         static readonly Vector2[] Corners = { new Vector2(0.13f, 0.13f), new Vector2(0.87f, 0.13f), new Vector2(0.13f, 0.87f), new Vector2(0.87f, 0.87f) };
         // Screen-space y points down. Array order is TL, TR, BL, BR.
@@ -118,7 +119,7 @@ namespace Tide
         readonly Stack<Wave> _wavePool = new Stack<Wave>(16);
         readonly Stack<Flash> _flashPool = new Stack<Flash>(24);
         readonly float[] _gunCd = new float[4];
-        float _nextBonus, _postWin = GhostGrace;
+        float _nextBonus, _postWin = PostWinFireTime;
 
         public Battle(int seed) : this(seed, Balance.Load()) { }
 
@@ -142,51 +143,57 @@ namespace Tide
             _nextBonus = tuning.bonusPeriod + Randf() * 60f;
         }
 
-        public void Redeem(int team, Skill skill, double amount, Vector2 hit, bool ghost)
+        public void Redeem(int team, Skill skill, double amount, Vector2 hit, bool deathrattle)
         {
             if (team < 0 || team > 3 || amount <= 0.0 || double.IsNaN(amount) || double.IsInfinity(amount)) return;
-            if (winner != -1 && (!ghost || _postWin <= 0f)) return;
             var b = bases[team];
-            if (!b.alive && !ghost) return;
-            var fx = b.p;
+            if (deathrattle)
+            {
+                if (b.alive || skill != Skill.Orb || b.deathTime != time) return;
+            }
+            else if (!b.alive || winner != -1) return;
+
             float mag = LogMag(amount);
+            b.totals[(int)skill] += amount;
 
             if (skill == Skill.Shield)
             {
-                if (!b.alive) return;
-                b.totals[(int)skill] += amount; b.shield += amount;
+                b.shield += amount;
                 AddFlash(team, b.p, 0.08f + 0.06f * mag, 0.30f);
                 return;
             }
-            b.totals[(int)skill] += amount;
             if (skill == Skill.Gun)
             {
-                if (b.alive) { b.ammo += amount; AddFlash(team, b.p + b.dir * 0.06f, 0.045f + 0.03f * mag, 0.20f); }
-                else if (PickEnemy(team) is int gt && gt >= 0)
-                {
-                    Vector2 d = Norm(bases[gt].p - b.p, b.dir), sp = b.p + d * 0.06f;
-                    SpawnShot(team, Skill.Gun, sp, d, GunRadius, 0.72f, float.PositiveInfinity, amount);
-                    AddFlash(team, fx, 0.05f, 0.20f);
-                }
+                b.ammo += amount;
+                AddFlash(team, b.p + b.dir * 0.06f, 0.045f + 0.03f * mag, 0.20f);
                 return;
             }
             if (skill == Skill.Orb)
             {
-                int tgt = PickEnemy(team);
-                Vector2 aim = team == commander && aimPoint.HasValue && !ghost
-                    ? Norm(aimPoint.Value - b.p, b.dir)
-                    : tgt >= 0 ? Norm(bases[tgt].p - b.p, b.dir) : b.dir;
-                Vector2 d = Rot(aim, (Randf() - 0.5f) * 0.24f);
                 float r = OrbRadius(amount);
-                // An outward-facing muzzle can be closer to the wall than
-                // one orb diameter. Launch along the reflected axis in that
-                // case rather than embedding the orb in its own shield.
-                float offset = b.MuzzleRadius + r + .002f;
-                Vector2 start = b.p + d * offset;
-                if (start.x < r || start.x > 1-r) d.x = -d.x;
-                if (start.y < r || start.y > 1-r) d.y = -d.y;
-                SpawnShot(team, Skill.Orb, b.p + d * offset, d, r, .24f - .07f * mag, 18f, amount);
-                AddFlash(team, fx, 0.05f + 0.04f * mag, 0.25f);
+                Vector2 start = b.p, d;
+                if (deathrattle)
+                {
+                    // The shield is gone. Even an outward roll starts at the
+                    // core, then rebounds off the wall through normal physics.
+                    d = Rot(Vector2.right, Randf() * (2f * Mathf.PI));
+                }
+                else
+                {
+                    int tgt = PickEnemy(team);
+                    Vector2 aim = team == commander && aimPoint.HasValue
+                        ? Norm(aimPoint.Value - b.p, b.dir)
+                        : tgt >= 0 ? Norm(bases[tgt].p - b.p, b.dir) : b.dir;
+                    d = Rot(aim, (Randf() - 0.5f) * 0.24f);
+                    // A muzzle near a wall needs room to clear its own shield.
+                    float offset = b.MuzzleRadius + r + .002f;
+                    start = b.p + d * offset;
+                    if (start.x < r || start.x > 1-r) d.x = -d.x;
+                    if (start.y < r || start.y > 1-r) d.y = -d.y;
+                    start = b.p + d * offset;
+                    AddFlash(team, b.p, 0.05f + 0.04f * mag, 0.25f);
+                }
+                SpawnShot(team, Skill.Orb, start, d, r, .24f - .07f * mag, 18f, amount);
             }
             else if (skill == Skill.Snipe)
             {
@@ -199,7 +206,7 @@ namespace Tide
             {
                 const float maxReach = 1.26f;
                 SpawnWave(team, b.p, b.MuzzleRadius, maxReach, (maxReach - b.MuzzleRadius) / StormSpeed, amount);
-                AddFlash(team, fx, 0.07f + 0.05f * mag, 0.32f);
+                AddFlash(team, b.p, 0.07f + 0.05f * mag, 0.32f);
             }
         }
 
@@ -233,7 +240,8 @@ namespace Tide
                     double weak = Mathf.Clamp(1f + 0.65f * (0.25f - b.share), 0.80f, 1.35f);
                     if (b.shield > 0.0) { b.shield -= (b.shield * fracDecay + flatDecay) * weak * dt; if (b.shield <= 0.0) BreakShield(b); }
                 }
-                float target = (30f + 21f * Mathf.Sqrt((float)(b.shield / 25e6))) / 480f;
+                // Preserve the starting footprint when changing the initial HP.
+                float target = (30f + 21f * Mathf.Sqrt((float)(b.shield / Math.Max(1, tuning.shield)))) / 480f;
                 b.rimRadius = Mathf.Lerp(b.rimRadius, Mathf.Min(target, MaxRimRadius), 1f - Mathf.Exp(-10f * dt));
                 AimTurret(b, dt);
             }
@@ -333,7 +341,7 @@ namespace Tide
 
         void SetWinner(int w)
         {
-            winner = w; winnerAt = time; _postWin = GhostGrace;
+            winner = w; winnerAt = time; _postWin = PostWinFireTime;
             // The time-limit tiebreak must leave the same single-survivor state as a knockout.
             foreach (var b in bases)
             {

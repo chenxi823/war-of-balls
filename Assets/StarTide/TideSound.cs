@@ -120,7 +120,7 @@ namespace Tide
             PlayOne(_impactClips[kind], vol, pitch, pan);
         }
 
-        public void Cast(int team, Skill skill, double amount, Vector2 p, bool ghost)
+        public void Cast(int team, Skill skill, double amount, Vector2 p, bool deathrattle)
         {
             if (_disposed || _muted) return;
             int idx = (int)skill;
@@ -139,9 +139,10 @@ namespace Tide
 
             int t = ClampTeam(team);
             float baseVol = skill == Skill.Gun ? 0.085f : (skill == Skill.Storm ? 0.18f : 0.14f);
-            float vol = baseVol * (0.72f + 0.55f * mag) * (ghost ? 1.15f : 1f);
-            float pitch = TeamPitch[t] * (ghost ? 1.15f : 1.0f) * RandRange(0.98f, 1.02f);
-            float pan = Mathf.Clamp((p.x - 186f) / 260f, -0.45f, 0.45f);
+            float vol = baseVol * (0.72f + 0.55f * mag) * (deathrattle ? 1.15f : 1f);
+            float pitch = TeamPitch[t] * (deathrattle ? 1.15f : 1.0f) * RandRange(0.98f, 1.02f);
+            float pan = deathrattle ? ((t & 1) == 0 ? -.35f : .35f)
+                                    : Mathf.Clamp((p.x - 186f) / 260f, -0.45f, 0.45f);
             PlayOne(_skillClips[idx], Mathf.Min(0.32f, vol), pitch, pan);
         }
 

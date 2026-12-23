@@ -19,7 +19,6 @@ namespace Tide
         public double value;
         public Vector2 p, v, old;
         public float radius;
-        public bool ghost;
     }
 
     public sealed class PipeLight
@@ -49,14 +48,14 @@ namespace Tide
         private const float PinRadius = 5f;
         private const float DividerRadius = 2.5f;
         private const float Gravity = 200f;
+        private const float GrowthGravity = Gravity * 1.25f;
         private const float MaxSpeed = 460f;
 
-        internal const float OuterWidth = 34f, MiddleWidth = 42f, InnerWidth = 46f;
+        internal const float OuterWidth = 31f, MiddleWidth = 38f, InnerWidth = 42f;
         private const float ChuteEdge = LeftWall + OuterWidth + MiddleWidth + InnerWidth;
         internal const float CushionHalfWidth = CenterX - ChuteEdge - DividerRadius;
         internal const float CushionTop = 202f;
         internal const float CushionBottom = 277f;
-        private const float BankUndersideMaxY = 293f;
 
         private const float LauncherX = 186f;
         private const float LauncherY = 36f;
@@ -67,32 +66,26 @@ namespace Tide
         private const float SteadyLaunchInterval = 0.10f;
 
         private const double BaseValue = 16.0;
-        // The same face value occupies less room as the match progresses.
-        // Physical size and aerodynamic weight have independent time scales.
-        private const float SizePeriod = 110f;
-        private const float WindPeriod = 108f;
-        // At this face value a marble receives half the available lift.
-        private const float LiftReference = 32768f;
-        private const double WindWarmup = 60.0;
-        private const float RadiusScale = 1.01f;
-        private const float MaxRadius = 21.75f;
-        private const double GhostMinValue = 1000000.0;
-        private const double GhostMaxValue = 26000000.0;
+        // At 1x, 735 simulation seconds = 24:30. Only the table conditions
+        // level off. Every successful trip still awards the full multiplier.
+        private const float GrowthDuration = 735f;
+        private const float GrowthDoublings = 10.5f;
+        private const double LiftExponent = 21.5, WarmupDoublings = 15, WindWarmup = 60;
+        private const float RadiusScale = .72f;
+        // Even exceptionally large marbles can just squeeze into a straight ×2.
+        private const float MaxRadius = InnerWidth * .5f - DividerRadius - .05f;
 
         private const float FlashDuration = 0.2f;
         private const float MaxStepDt = 0.05f;
 
         private struct BallMeta
         {
-            public float age;
             public float stuckTime;
             public float anchorTimer;
             public Vector2 anchorPos;
             public float valueSteps;
             public float lift;
-            public bool ghostBounced;
             public float impactCooldown;
-            public float postBounceAge;
         }
 
         private struct PipeMeta
@@ -112,7 +105,6 @@ namespace Tide
             public Skill skill;
             public double amount;
             public Vector2 point;
-            public bool ghost;
         }
 
         private struct PendingImpact
@@ -199,6 +191,7 @@ namespace Tide
 
         public float offset;
         public float angle;
+        // A deathrattle bypasses the skill belt and has no floor impact point.
         public Action<int, Skill, double, Vector2, bool> Redeem;
         public Action<int, Vector2, int> Impact;
 
@@ -282,12 +275,14 @@ namespace Tide
             }
 
             _elapsed += dt;
-            _sizeShift = (float)(_elapsed / SizePeriod);
-            // Start with a light jet so small marbles can pay out early.
-            // Increase lift continuously as even high values become compact.
-            double windSteps = _elapsed / WindPeriod - 8.0 * Math.Exp(-_elapsed / WindWarmup);
-            _liftMass = LiftReference * Math.Pow(2.0, windSteps);
-            WindProgress = Mathf.Clamp01((float)((windSteps + 8.0) / 22.0));
+            // Smoothly move the size and lift curves through the same number
+            // of doublings. A weak opening jet lets the first skills fire early.
+            double elapsed = Math.Min(_elapsed, GrowthDuration);
+            float phase = Mathf.SmoothStep(0f, 1f, (float)elapsed / GrowthDuration);
+            _sizeShift = GrowthDoublings * phase;
+            double warmup = WarmupDoublings * Math.Exp(-elapsed / WindWarmup);
+            _liftMass = Math.Pow(2.0, LiftExponent + _sizeShift - warmup);
+            WindProgress = (float)((WarmupDoublings - warmup + _sizeShift) / (WarmupDoublings + GrowthDoublings));
             _pendingRedeems.Clear();
             _pendingImpacts.Clear();
 
@@ -362,7 +357,7 @@ namespace Tide
                 _queue.RemoveAt(0);
                 if (!IsDead(next.team))
                 {
-                    SpawnMarble(next.team, next.value, false, true);
+                    SpawnMarble(next.team, next.value);
                     if (_initialPending > 0)
                     {
                         _initialPending--;
@@ -379,9 +374,8 @@ namespace Tide
             for (int i = 0; i < balls.Count; ++i)
             {
                 Marble m = balls[i];
-                if (m.ghost) continue;
                 BallMeta meta = _ballMeta[i];
-                m.radius = RadiusAt(meta.valueSteps, _sizeShift);
+                m.radius = GrowthRadius(meta.valueSteps);
                 meta.lift = LiftFactor(m.value, _liftMass);
                 _ballMeta[i] = meta;
             }
@@ -410,7 +404,7 @@ namespace Tide
                 for (int i = 0; i < _pendingImpacts.Count; i++)
                 {
                     PendingImpact ev = _pendingImpacts[i];
-                    impactHandler(ev.team, ev.point, ev.kind);
+                    if (!IsDead(ev.team)) impactHandler(ev.team, ev.point, ev.kind);
                 }
             }
 
@@ -420,7 +414,7 @@ namespace Tide
                 for (int i = 0; i < _pendingRedeems.Count; i++)
                 {
                     PendingRedeem ev = _pendingRedeems[i];
-                    redeemHandler(ev.team, ev.skill, ev.amount, ev.point, ev.ghost);
+                    if (!IsDead(ev.team)) redeemHandler(ev.team, ev.skill, ev.amount, ev.point, false);
                 }
             }
         }
@@ -433,16 +427,15 @@ namespace Tide
             }
 
             _dead[team] = true;
+            // Each unpaid marble is in exactly one place. Return pipes already
+            // hold the multiplied value, even before the next launcher cycle.
             double total = 0.0;
 
             for (int i = balls.Count - 1; i >= 0; i--)
             {
                 if (balls[i].team == team)
                 {
-                    if (!balls[i].ghost)
-                    {
-                        total += balls[i].value;
-                    }
+                    total += balls[i].value;
                     balls.RemoveAt(i);
                     _ballMeta.RemoveAt(i);
                 }
@@ -463,14 +456,12 @@ namespace Tide
                 if (_queue[i].team == team)
                 {
                     total += _queue[i].value;
+                    if (i < _initialPending) --_initialPending;
                     _queue.RemoveAt(i);
                 }
             }
 
-            if (total < GhostMinValue) total = GhostMinValue;
-            else if (total > GhostMaxValue) total = GhostMaxValue;
-
-            SpawnMarble(team, total, true, false);
+            if (total > 0) Redeem?.Invoke(team, Skill.Orb, total, Vector2.zero, true);
         }
 
         public void Bonus(int team)
@@ -489,27 +480,12 @@ namespace Tide
             {
                 Marble m = balls[i];
                 BallMeta meta = _ballMeta[i];
-                meta.age += dt;
                 if (meta.impactCooldown > 0f)
                 {
                     meta.impactCooldown -= dt;
                 }
-                if (meta.ghostBounced)
-                {
-                    meta.postBounceAge += dt;
-                }
-
-                // Gravity.
-                m.v.y += Gravity * dt;
-
-                if (m.ghost)
-                {
-                    ApplyGhostGuidance(m, ref meta, dt);
-                }
-                else
-                {
-                    ApplyAirCushion(m, meta.lift, dt);
-                }
+                m.v.y += GrowthGravity * dt;
+                ApplyAirCushion(m, meta.lift, dt);
 
                 // Clamp speed to prevent tunneling or runaway energy.
                 float speedSq = m.v.sqrMagnitude;
@@ -534,33 +510,12 @@ namespace Tide
                     m.v = new Vector2(NextRange(-30f, 30f), 120f);
                 }
 
-                // Anti-stuck detection.
-                if (m.ghost && (meta.age >= 8.0f || meta.postBounceAge >= 2.8f))
-                {
-                    meta.stuckTime = 0f;
-                }
-                else
-                {
-                    UpdateAntiStuck(m, ref meta, dt);
-                }
-
-                // Outer playfield walls.
+                UpdateAntiStuck(m, ref meta, dt);
                 ResolveWalls(m, ref meta);
+                ResolvePins(m, ref meta);
+                ResolveCapsules(m, ref meta);
 
-                // Pins (ghost bypasses pins only in late failsafe).
-                if (!m.ghost || (meta.age < 6.0f && meta.postBounceAge < 2.2f))
-                {
-                    ResolvePins(m, ref meta);
-                }
-
-                // Multiplier divider/funnel/underside capsules (ghost skips banks to avoid getting delayed).
-                if (!m.ghost)
-                {
-                    ResolveCapsules(m, ref meta);
-                }
-
-                // Check multiplier slot capture for non-ghost balls.
-                if (!m.ghost && TryCaptureMultiplier(m))
+                if (TryCaptureMultiplier(m))
                 {
                     balls.RemoveAt(i);
                     _ballMeta.RemoveAt(i);
@@ -573,51 +528,18 @@ namespace Tide
                     Vector2 hitPoint = new Vector2(Mathf.Clamp(m.p.x, LeftWall, RightWall), BottomFloor);
                     Skill landed = SkillAt(hitPoint.x);
 
-                    if (m.ghost)
-                    {
-                        if (!meta.ghostBounced && landed == Skill.Shield)
-                        {
-                            meta.ghostBounced = true;
-                            meta.postBounceAge = 0f;
-                            m.p.y = BottomFloor - m.radius - 0.5f;
-                            m.v.y = -190f;
-                            float dirSign = m.p.x < CenterX ? 1f : -1f;
-                            m.v.x = dirSign * NextRange(45f, 95f);
-                            QueueImpact(m.team, hitPoint, 1, ref meta);
-                            _ballMeta[i] = meta;
-                            continue;
-                        }
-
-                        Skill award = meta.ghostBounced ? Skill.Orb : landed;
-                        _pendingRedeems.Add(new PendingRedeem
-                        {
-                            team = m.team,
-                            skill = award,
-                            amount = m.value,
-                            point = hitPoint,
-                            ghost = true
-                        });
-                        balls.RemoveAt(i);
-                        _ballMeta.RemoveAt(i);
-                        continue;
-                    }
-
-                    // Normal ball floor redemption + immediate queued replacement with value 16.
+                    // Queue a fresh marble when one reaches the skill belt.
                     int team = m.team;
                     double amount = m.value;
                     balls.RemoveAt(i);
                     _ballMeta.RemoveAt(i);
-                    if (!IsDead(team))
-                    {
-                        EnqueueLaunch(team, BaseValue);
-                    }
+                    EnqueueLaunch(team, BaseValue);
                     _pendingRedeems.Add(new PendingRedeem
                     {
                         team = team,
                         skill = landed,
                         amount = amount,
-                        point = hitPoint,
-                        ghost = false
+                        point = hitPoint
                     });
                     continue;
                 }
@@ -627,37 +549,6 @@ namespace Tide
 
             // Moving ball-ball elastic collisions.
             ResolveBallCollisions();
-        }
-
-        private void ApplyGhostGuidance(Marble m, ref BallMeta meta, float dt)
-        {
-            if (meta.age >= 6.0f || meta.postBounceAge >= 2.2f)
-            {
-                // Guaranteed quick payout well within 10s.
-                float targetX = Mathf.Clamp(m.p.x, LeftWall + m.radius + 2f, RightWall - m.radius - 2f);
-                m.v.x += (targetX - m.p.x) * 8f * dt;
-                m.v.x *= Mathf.Clamp01(1f - 3f * dt);
-                if (m.v.y < 260f) m.v.y = 260f;
-                return;
-            }
-
-            if (!meta.ghostBounced && m.p.y < BankUndersideMaxY)
-            {
-                // Steer smoothly through the center gap.
-                float desiredVx = Mathf.Clamp((CenterX - m.p.x) * 4.5f, -210f, 210f);
-                float steer = 6.5f * dt;
-                if (steer > 1f) steer = 1f;
-                m.v.x += (desiredVx - m.v.x) * steer;
-                if (m.v.y < 115f)
-                {
-                    m.v.y += 420f * dt;
-                }
-            }
-            else if (meta.ghostBounced && m.p.y < 304f)
-            {
-                // Keep post-Shield bounce comfortably inside the lower triangle.
-                if (m.v.y < 0f) m.v.y = 25f;
-            }
         }
 
         // Finite work over the chute: slow arrivals can turn around while a fast
@@ -704,16 +595,8 @@ namespace Tide
                 if (m.p.x < LeftWall + m.radius + 14f) kickSide = 1f;
                 else if (m.p.x > RightWall - m.radius - 14f) kickSide = -1f;
 
-                if (m.ghost)
-                {
-                    m.v.x = Mathf.Clamp((CenterX - m.p.x) * 3.5f, -150f, 150f);
-                    m.v.y = 180f;
-                }
-                else
-                {
-                    m.v.x = kickSide * NextRange(90f, 145f);
-                    m.v.y = -NextRange(150f, 205f);
-                }
+                m.v.x = kickSide * NextRange(90f, 145f);
+                m.v.y = -NextRange(150f, 205f);
             }
         }
 
@@ -811,9 +694,7 @@ namespace Tide
                     // Prevent dead-center balancing on top of a pin.
                     if (ny < -0.78f && Mathf.Abs(nx) < 0.14f)
                     {
-                        float nudgeSide = m.ghost
-                            ? (pin.x <= CenterX ? 1f : -1f)
-                            : (_rng.Next(2) == 0 ? -1f : 1f);
+                        float nudgeSide = _rng.Next(2) == 0 ? -1f : 1f;
                         m.v.x += nudgeSide * NextRange(38f, 65f);
                     }
 
@@ -976,12 +857,6 @@ namespace Tide
                         continue;
                     }
 
-                    // Ghosts don't get physically trapped by normal marble stacks.
-                    if (a.ghost || b.ghost)
-                    {
-                        continue;
-                    }
-
                     float dist = Mathf.Sqrt(distSq);
                     float nx, ny;
                     if (dist > 0.0001f)
@@ -1030,69 +905,43 @@ namespace Tide
             }
         }
 
-        private void SpawnMarble(int team, double value, bool ghost, bool deferImpact)
+        private void SpawnMarble(int team, double value)
         {
             float steps = (float)Math.Log(value / BaseValue, 2.0);
-            float radius = RadiusAt(steps, _sizeShift);
-
-            Vector2 dir;
-            Vector2 pos;
-            Vector2 vel;
-
-            if (ghost)
-            {
-                dir = new Vector2(NextRange(-0.10f, 0.10f), 1f).normalized;
-                pos = new Vector2(LauncherX, LauncherY) + dir * (radius + 4f);
-                vel = dir * (LaunchSpeed + 10f);
-            }
-            else
-            {
-                float rad = angle * Mathf.Deg2Rad;
-                dir = new Vector2(Mathf.Sin(rad), Mathf.Cos(rad));
-                float spawnDist = Mathf.Max(14f, radius + 4f);
-                pos = new Vector2(LauncherX, LauncherY) + dir * spawnDist;
-                pos.x = Mathf.Clamp(pos.x, LeftWall + radius + 1f, RightWall - radius - 1f);
-                pos.y = Mathf.Max(pos.y, TopWall + radius + 1f);
-                float speed = LaunchSpeed + NextRange(-8f, 8f);
-                vel = dir * speed;
-            }
+            float radius = GrowthRadius(steps);
+            float rad = angle * Mathf.Deg2Rad;
+            var dir = new Vector2(Mathf.Sin(rad), Mathf.Cos(rad));
+            float spawnDist = Mathf.Max(14f, radius + 4f);
+            Vector2 pos = new Vector2(LauncherX, LauncherY) + dir * spawnDist;
+            pos.x = Mathf.Clamp(pos.x, LeftWall + radius + 1f, RightWall - radius - 1f);
+            pos.y = Mathf.Max(pos.y, TopWall + radius + 1f);
+            float speed = LaunchSpeed + NextRange(-8f, 8f);
 
             balls.Add(new Marble
             {
                 team = team,
                 value = value,
                 p = pos,
-                v = vel,
+                v = dir * speed,
                 old = pos,
-                radius = radius,
-                ghost = ghost
+                radius = radius
             });
 
             _ballMeta.Add(new BallMeta
             {
-                age = 0f,
                 stuckTime = 0f,
                 anchorTimer = 0f,
                 anchorPos = pos,
                 valueSteps = steps,
-                ghostBounced = false,
-                impactCooldown = 0.04f,
-                postBounceAge = 0f
+                impactCooldown = 0.04f
             });
 
-            if (deferImpact)
+            _pendingImpacts.Add(new PendingImpact
             {
-                _pendingImpacts.Add(new PendingImpact
-                {
-                    team = team,
-                    point = pos,
-                    kind = 3
-                });
-            }
-            else
-            {
-                Impact?.Invoke(team, pos, 3);
-            }
+                team = team,
+                point = pos,
+                kind = 3
+            });
         }
 
         private void EnqueueLaunch(int team, double value)
@@ -1133,16 +982,16 @@ namespace Tide
             return belt[idx];
         }
 
-        // Smoothly compress the lower end so small labels remain legible. The
-        // largest diameter clears the central chute and the pegs below it,
-        // but not even the widest multiplier. Face value is never clipped.
-        private static float RadiusAt(float steps, float shift)
+        // One radius for the launcher, live collisions and rendering. Round
+        // off the last unit of growth so the widest slot remains passable.
+        private float GrowthRadius(float steps)
         {
-            float d = steps - shift;
-            float size = 5f + RadiusScale * .5f * (d + Mathf.Sqrt(d*d + 1f));
-            if (size <= 20f) return size;
-            float excess = size - 20f;
-            return 20f + excess / (1f + excess / (MaxRadius - 20f));
+            float d = steps - _sizeShift;
+            float size = 10f / 3f + RadiusScale * .5f * (d + Mathf.Sqrt(d*d + 1f));
+            const float shoulder = MaxRadius - 1f;
+            if (size <= shoulder) return size;
+            float excess = size - shoulder;
+            return shoulder + excess / (1f + excess);
         }
 
         private float NextRange(float min, float max)

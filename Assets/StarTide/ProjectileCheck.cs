@@ -211,9 +211,10 @@ namespace Tide
 
             match = new Battle(10) { commander = 0, aimPoint = new Vector2(.87f,.13f) };
             foreach (var b in match.bases) b.ammo = 0;
+            double initialShield = match.bases[1].shield;
             match.Redeem(0, Skill.Snipe, 6000000, Vector2.zero, false);
             for (int i = 0; i < 160; ++i) match.Step(Dt);
-            Require(match.shots.Count == 0 && match.flashes.Count == 0 && match.bases[1].shield < 20e6,
+            Require(match.shots.Count == 0 && match.flashes.Count == 0 && initialShield - match.bases[1].shield > 5e6,
                 "Shield should absorb the whole sniper volley silently");
 
             // Isolate a single degree pair and put an enemy orb in its path.

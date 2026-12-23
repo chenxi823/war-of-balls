@@ -412,15 +412,15 @@ namespace Tide
             }
         }
 
-        private void OnTableRedeem(int team, Skill skill, double amount, Vector2 point, bool ghost)
+        private void OnTableRedeem(int team, Skill skill, double amount, Vector2 point, bool deathrattle)
         {
-            _battle.Redeem(team, skill, amount, point, ghost);
+            _battle.Redeem(team, skill, amount, point, deathrattle);
             if (!_fastForwarding)
             {
-                _pinView.Redeem(team, skill, amount, point, ghost);
+                if (!deathrattle) _pinView.Redeem(team, skill, amount, point);
                 if (_sound != null)
                 {
-                    _sound.Cast(team, skill, amount, point, ghost);
+                    _sound.Cast(team, skill, amount, point, deathrattle);
                 }
             }
         }

@@ -86,7 +86,6 @@ namespace Tide
             public int team;
             public Vector2 p0, p1, p2;
             public float age, life, width, seed;
-            public bool ghost;
         }
 
         private struct PipePath
@@ -216,7 +215,7 @@ namespace Tide
                 GUI.matrix = savedMatrix;
 
                 // 8. Marble tapering colored trails + glass marbles.
-                DrawBalls(table.balls, time);
+                DrawBalls(table.balls);
 
                 // 9. Impact/redeem shockwave rings & velocity-aligned spark needles.
                 DrawRings();
@@ -287,7 +286,7 @@ namespace Tide
             }
         }
 
-        public void Redeem(int team, Skill skill, double amount, Vector2 p, bool ghost)
+        public void Redeem(int team, Skill skill, double amount, Vector2 p)
         {
             if (_disposed) return;
             int t = ClampTeam(team);
@@ -304,16 +303,16 @@ namespace Tide
 
             // Bonus burst sparks & floor rings at redemption site.
             SpawnRing(origin, 4f, 28f + 16f * mag, 0.30f, new Color(bright.r, bright.g, bright.b, 0.95f));
-            SpawnRing(origin, 2f, 18f + 10f * mag, 0.22f, new Color(1f, 1f, 1f, ghost ? 0.95f : 0.75f));
+            SpawnRing(origin, 2f, 18f + 10f * mag, 0.22f, new Color(1f, 1f, 1f, 0.75f));
 
-            int sparkCount = ghost ? 9 : 6 + (int)(mag * 4f);
+            int sparkCount = 6 + (int)(mag * 4f);
             for (int i = 0; i < sparkCount; i++)
             {
                 float a = RandRange(-Mathf.PI * 0.96f, -Mathf.PI * 0.04f);
                 float sp = RandRange(65f, 195f + 75f * mag);
                 Color c;
                 int m = i % 3;
-                if (m == 0) c = Color.Lerp(bright, Color.white, ghost ? 0.78f : 0.55f);
+                if (m == 0) c = Color.Lerp(bright, Color.white, 0.55f);
                 else if (m == 1) c = main;
                 else c = Color.Lerp(main, Color.white, 0.25f);
                 SpawnSpark(origin, new Vector2(Mathf.Cos(a) * sp, Mathf.Sin(a) * sp), RandRange(0.24f, 0.44f), RandRange(1.6f, 3.2f), 3.8f, c);
@@ -336,9 +335,8 @@ namespace Tide
             arc.p2 = target;
             arc.age = 0f;
             arc.life = ArcDuration;
-            arc.width = (ghost ? 1.7f : 1.1f) + mag * .6f;
+            arc.width = 1.1f + mag * .6f;
             arc.seed = RandRange(0f, 100f);
-            arc.ghost = ghost;
         }
 
         public void Dispose()
@@ -566,7 +564,7 @@ namespace Tide
             }
         }
 
-        private void DrawBalls(List<Marble> balls, float time)
+        private void DrawBalls(List<Marble> balls)
         {
             if (balls == null || balls.Count == 0) return;
 
@@ -595,7 +593,7 @@ namespace Tide
                 int t = ClampTeam(m.team);
                 Color main = TeamMain[t];
                 Color bright = TeamBright[t];
-                float alpha = (m.ghost ? .48f : .89f) * Mathf.SmoothStep(0f, 1f, len / 8f);
+                float alpha = .89f * Mathf.SmoothStep(0f, 1f, len / 8f);
 
                 GUI.matrix = TideGui.Rotated(baseM, ang, m.p);
 
@@ -620,26 +618,8 @@ namespace Tide
                 // Sprite includes shadow & subtle caustic halo padding (radius occupies 34/48 of half-size).
                 float drawHalf = r * (48f / 34f);
 
-                if (m.ghost)
-                {
-                    float pulse = 0.58f + 0.16f * Mathf.Sin(time * 9f + i * 1.1f);
-                    Color main = TeamMain[t];
-                    GUI.color = new Color(main.r, main.g, main.b, 0.34f * pulse);
-                    GUI.DrawTexture(new Rect(m.p.x - drawHalf * 1.35f, m.p.y - drawHalf * 1.35f, drawHalf * 2.7f, drawHalf * 2.7f), _glowTex);
-                    GUI.color = new Color(1f, 1f, 1f, pulse);
-                }
-                else
-                {
-                    GUI.color = Color.white;
-                }
-
+                GUI.color = Color.white;
                 GUI.DrawTexture(new Rect(m.p.x - drawHalf, m.p.y - drawHalf, drawHalf * 2f, drawHalf * 2f), _marbleTex[t]);
-
-                if (m.ghost)
-                {
-                    GUI.color = new Color(0.92f, 0.97f, 1f, 0.65f);
-                    GUI.DrawTexture(new Rect(m.p.x - r * 1.28f, m.p.y - r * 1.28f, r * 2.56f, r * 2.56f), _ringTex);
-                }
             }
         }
 
@@ -693,7 +673,7 @@ namespace Tide
                 Vector2 size = _labelStyle.CalcSize(_measure);
                 float scale = Mathf.Min(.58f, 1.74f * m.radius / Mathf.Max(1f, size.x));
                 GUI.matrix = baseM * Matrix4x4.TRS(m.p, Quaternion.identity, new Vector3(scale, scale, 1f));
-                GUI.color = m.ghost ? new Color(0.92f, 0.97f, 1f, 0.95f) : Color.white;
+                GUI.color = Color.white;
                 GUI.Label(new Rect(-.5f * size, size), _measure, _labelStyle);
             }
             GUI.matrix = baseM;

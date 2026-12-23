@@ -18,18 +18,18 @@ public static class TideChecks
     public static void Tournament()
     {
         Directory.CreateDirectory("Captures");
-        File.WriteAllText("Captures/tournament.csv","seed,seconds,winner,alive,redemptionCount,ghosts,max,skillCounts\n");
+        File.WriteAllText("Captures/tournament.csv","seed,seconds,winner,alive,redemptionCount,deathrattles,max,skillCounts\n");
         int seed=0;
         void Run(){
             if (++seed==20) EditorApplication.update-=Run;
             var pins=new PinTable(seed);
             var battle=new Battle(seed);
             battle.Killed=pins.Kill; battle.Bonus=pins.Bonus;
-            int count=0,ghosts=0;double max=0;
+            int count=0,deathrattles=0;double max=0;
             var kinds=new int[5];
-            pins.Redeem=(t,s,x,p,g)=>{
-                count++;if(g)ghosts++;max=Math.Max(max,x);kinds[(int)s]++;
-                battle.Redeem(t,s,x,p,g);
+            pins.Redeem=(t,s,x,p,deathrattle)=>{
+                count++;if(deathrattle)deathrattles++;max=Math.Max(max,x);kinds[(int)s]++;
+                battle.Redeem(t,s,x,p,deathrattle);
             };
             float finish=0;
             for(int f=0;f<60*1520;f++){
@@ -43,7 +43,7 @@ public static class TideChecks
                 if(b.alive)alive++;
                 if(double.IsNaN(b.shield+b.hp+b.ammo+b.share))throw new Exception("bad base state in seed "+seed);
             }
-            File.AppendAllText("Captures/tournament.csv",FormattableString.Invariant($"{seed},{finish / TideGame.BasePace:F2},{battle.winner},{alive},{count},{ghosts},{max},{string.Join("/",kinds)}\n"));
+            File.AppendAllText("Captures/tournament.csv",FormattableString.Invariant($"{seed},{finish / TideGame.BasePace:F2},{battle.winner},{alive},{count},{deathrattles},{max},{string.Join("/",kinds)}\n"));
         }
         EditorApplication.update+=Run;
     }
@@ -84,7 +84,7 @@ public static class TideChecks
         int[] hits=new int[5], teams=new int[4];
         double max=0;
         int tick=0,first=-1;
-        table.Redeem=(team,skill,x,p,g)=>{
+        table.Redeem=(team,skill,x,p,_)=>{
             if(first<0)first=tick;
             hits[(int)skill]++; teams[team]++;max=Math.Max(max,x);
         };
