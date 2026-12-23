@@ -1,0 +1,12 @@
+{
+  "dependencies": {
+    "com.unity.render-pipelines.universal": "17.5.0",
+    "com.unity.ugui": "2.5.0",
+    "com.unity.modules.audio": "1.0.0",
+    "com.unity.modules.imageconversion": "1.0.0",
+    "com.unity.modules.screencapture": "1.0.0",
+    "com.unity.modules.imgui": "1.0.0",
+    "com.coplaydev.unity-mcp": "file:unity-mcp-10.1.2.tgz",
+    "com.unity.nuget.newtonsoft-json": "3.2.2"
+  }
+}
