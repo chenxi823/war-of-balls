@@ -23,17 +23,10 @@ namespace Tide
 
         private const float BattleDt = 1f / 60f;
         private const float TableDt = 1f / 120f;
-        private const float MinFluidWallDt = (1f / 60f) - 0.002f;
-        private const float MaxFluidDt = 0.067f;
-        private const float SeekFluidTailSeconds = 20f;
-
-        private const float ConquerStartSeconds = 6f;
+        // Simulation seconds per clock second at 1x. Keep both physics steps fixed.
+        public const float BasePace = .5f;
         private const float ResultsDelaySeconds = 13f;
         private const float ControlsShowSeconds = 3f;
-
-        private const int TeamCount = 4;
-        private const float FountainRotateSpeed = 1.4f;
-        private const float SpearDuration = 5f;
 
         private const float StripW = 672f;
         private const float StripH = 30f;
@@ -52,13 +45,12 @@ namespace Tide
         private const int BtnCount = 10;
 
         private static readonly float[] Speeds = { 0.5f, 1f, 2f, 4f };
-        private static readonly Vector2 ArenaCenter = new Vector2(0.5f, 0.5f);
 
         private static TideGame _instance;
 
         private PinTable _table;
         private Battle _battle;
-        private StarFluid _fluid;
+        private StarFluid _territory;
         private ArenaView _arena;
         private PinView _pinView;
         private TideSound _sound;
@@ -74,11 +66,7 @@ namespace Tide
         private float _resultsElapsed;
 
         private float _simAcc;
-        private float _fluidWallAcc;
-        private float _pendingFluidSimDt;
-        private int _battleTicksSinceFluid;
         private bool _fastForwarding;
-        private bool _skipFluid;
 
         private float _controlsTimer;
         private Vector2 _lastMouseScreen;
@@ -194,10 +182,10 @@ namespace Tide
                 }
             }
 
-            _simAcc += rawDt * _speed;
-            _fluidWallAcc += rawDt;
+            float rate = BasePace * _speed;
+            _simAcc += rawDt * rate;
 
-            int maxSteps = Mathf.Max(8, Mathf.CeilToInt(_speed * 6f));
+            int maxSteps = Mathf.Max(8, Mathf.CeilToInt(rate * 6f));
             int steps = 0;
             bool enteredResults = false;
 
@@ -209,9 +197,7 @@ namespace Tide
                 _table.Step(TableDt);
                 _table.Step(TableDt);
                 _battle.Step(BattleDt);
-
-                _battleTicksSinceFluid++;
-                _pendingFluidSimDt += BattleDt;
+                _arena.SampleParticles(_battle);
 
                 if (_battle.winner != -1 && (_battle.time - _battle.winnerAt) >= ResultsDelaySeconds)
                 {
@@ -222,17 +208,9 @@ namespace Tide
 
             if (enteredResults)
             {
-                StepFluidNow(_pendingFluidSimDt);
                 _showingResults = true;
                 _resultsElapsed = 0f;
                 _simAcc = 0f;
-                return;
-            }
-
-            // 1x: 1 fluid step per 2 battle ticks (30 Hz); faster speeds cap at 60 Hz wall-clock.
-            if (_battleTicksSinceFluid >= 2 && _fluidWallAcc >= MinFluidWallDt)
-            {
-                StepFluidNow(_pendingFluidSimDt);
             }
         }
 
@@ -258,7 +236,7 @@ namespace Tide
                 {
                     if (!_showingResults || _resultsElapsed < .6f)
                     {
-                        _arena.Draw(_battle, _fluid != null ? _fluid.Image : null);
+                        _arena.Draw(_battle, _territory);
                         _pinView.Draw(_table, _battle.time);
                     }
                     if (_showingResults)
@@ -320,22 +298,17 @@ namespace Tide
             _showingResults = false;
             _resultsElapsed = 0f;
             _simAcc = 0f;
-            _fluidWallAcc = 0f;
-            _pendingFluidSimDt = 0f;
-            _battleTicksSinceFluid = 0;
             _fastForwarding = false;
-            _skipFluid = false;
             _cachedSeconds = -1;
             _cachedSeed = int.MinValue;
 
             _table = new PinTable(_seed);
             _battle = new Battle(_seed) { commander = _player };
-            // Keep the baked textures and GPU buffers, clear only the previous round's state.
-            if (_fluid == null) _fluid = new StarFluid(1024);
-            else _fluid.Reset();
+            // Keep the baked textures and GPU buffers between rounds.
+            if (_territory == null) _territory = new StarFluid();
             if (_arena == null) _arena = new ArenaView();
             else _arena.Reset();
-            if (_pinView == null) _pinView = new PinView();
+            if (_pinView == null) _pinView = new PinView(_font);
             else _pinView.Reset();
             if (_results == null) _results = new Results();
             else _results.Reset();
@@ -349,7 +322,6 @@ namespace Tide
             _table.Impact = OnTableImpact;
             _battle.Bonus = _table.Bonus;
             _battle.Killed = OnBattleKilled;
-            _battle.Ink = OnBattleInk;
 
             if (seekSeconds > 0f)
             {
@@ -370,7 +342,6 @@ namespace Tide
             {
                 _battle.Bonus = null;
                 _battle.Killed = null;
-                _battle.Ink = null;
                 _battle = null;
             }
         }
@@ -396,19 +367,18 @@ namespace Tide
                 _arena = null;
             }
 
-            if (_fluid != null)
+            if (_territory != null)
             {
-                _fluid.Dispose();
-                _fluid = null;
+                _territory.Dispose();
+                _territory = null;
             }
         }
 
         private void FastForward(float seekSeconds)
         {
-            int targetTicks = Mathf.Max(0, Mathf.RoundToInt(seekSeconds / BattleDt));
-            int fluidTailTicks = Mathf.RoundToInt(SeekFluidTailSeconds / BattleDt);
-            int fluidStartTick = Mathf.Max(0, targetTicks - fluidTailTicks);
-
+            int targetTicks = Mathf.Max(0, Mathf.RoundToInt(seekSeconds * BasePace / BattleDt));
+            // Only the bright sniper filaments need a short history.
+            int trailStartTick = targetTicks - ParticleTrails.History;
             _fastForwarding = true;
             try
             {
@@ -417,37 +387,20 @@ namespace Tide
                     if (_battle.winner != -1 && (_battle.time - _battle.winnerAt) >= ResultsDelaySeconds)
                     {
                         _showingResults = true;
-                        _resultsElapsed = (targetTicks - tick) * BattleDt;
+                        _resultsElapsed = (targetTicks - tick) * BattleDt / BasePace;
                         break;
                     }
-
-                    bool enableFluid = tick >= fluidStartTick;
-                    _skipFluid = !enableFluid;
 
                     _table.Step(TableDt);
                     _table.Step(TableDt);
                     _battle.Step(BattleDt);
 
                     bool hitResults = _battle.winner != -1 && (_battle.time - _battle.winnerAt) >= ResultsDelaySeconds;
-                    if (enableFluid)
-                    {
-                        _battleTicksSinceFluid++;
-                        _pendingFluidSimDt += BattleDt;
-                        if (_battleTicksSinceFluid >= 2 || tick == targetTicks - 1 || hitResults)
-                        {
-                            StepFluidNow(_pendingFluidSimDt);
-                        }
-                    }
-
+                    if (tick >= trailStartTick) _arena.SampleParticles(_battle);
                     if (hitResults)
                     {
-                        if (!enableFluid && _fluid != null && _battle.winner != -1)
-                        {
-                            _fluid.Conquer(_battle.winner, 1f);
-                            _fluid.Step(BattleDt * 2f, _battle.time);
-                        }
                         _showingResults = true;
-                        _resultsElapsed = (targetTicks - 1 - tick) * BattleDt;
+                        _resultsElapsed = (targetTicks - 1 - tick) * BattleDt / BasePace;
                         break;
                     }
                 }
@@ -455,11 +408,7 @@ namespace Tide
             finally
             {
                 _fastForwarding = false;
-                _skipFluid = false;
                 _simAcc = 0f;
-                _fluidWallAcc = 0f;
-                _battleTicksSinceFluid = 0;
-                _pendingFluidSimDt = 0f;
             }
         }
 
@@ -496,90 +445,6 @@ namespace Tide
             {
                 _sound.Kill(team);
             }
-        }
-
-        private void OnBattleInk(int team, Vector2 p, Vector2 velocity, float radius, float power)
-        {
-            if (!_skipFluid && _fluid != null)
-            {
-                _fluid.Add(team, p, velocity, radius, power);
-            }
-        }
-
-        private void StepFluidNow(float fluidDt)
-        {
-            if (_fluid == null || _battle == null)
-            {
-                return;
-            }
-
-            float t = _battle.time;
-
-            for (int team = 0; team < TeamCount; team++)
-            {
-                BaseState b = _battle.bases[team];
-                if (!b.alive)
-                {
-                    continue;
-                }
-
-                // Rotating fountain around corner turret.
-                float a = team * (Mathf.PI * 0.5f) + t * FountainRotateSpeed;
-                Vector2 d = new Vector2(Mathf.Cos(a), Mathf.Sin(a));
-                _fluid.Add(team, b.p + d * 0.04f, d * 0.18f, 0.07f, 0.5f);
-
-                // Ongoing directed ink from turret barrel.
-                _fluid.Add(team, b.p + b.dir * 0.055f, b.dir * 0.30f, 0.03f, 0.50f);
-
-                // Opening spear lunging toward center during first 5 seconds.
-                if (t < SpearDuration)
-                {
-                    Vector2 toCenter = ArenaCenter - b.p;
-                    Vector2 spearPos = b.p + toCenter * (t / SpearDuration);
-                    Vector2 spearDir = toCenter.sqrMagnitude > 1e-6f ? toCenter.normalized : b.dir;
-                    _fluid.Add(team, spearPos, spearDir * 0.32f, 0.022f, 0.96f);
-                }
-            }
-
-            for (int i = 0; i < _battle.shots.Count; i++)
-            {
-                Shot shot = _battle.shots[i];
-                if (shot.skill == Skill.Orb)
-                {
-                    _fluid.Add(shot.team, shot.p, shot.dir * 0.2f, shot.radius * 1.12f, 0.95f);
-                }
-                else if (shot.skill == Skill.Snipe)
-                {
-                    _fluid.Add(shot.team, shot.p, shot.dir * 0.65f, 0.014f, 0.72f);
-                }
-            }
-
-            for (int i = 0; i < _battle.waves.Count; i++)
-            {
-                Wave w = _battle.waves[i];
-                if (w.life > 0f)
-                {
-                    _fluid.Ring(w.team, w.p, w.radius, 0.75f);
-                }
-            }
-
-            if (_battle.winner != -1)
-            {
-                float postWin = t - _battle.winnerAt;
-                if (postWin >= ConquerStartSeconds)
-                {
-                    float progress = Mathf.Clamp01((postWin - ConquerStartSeconds) / (ResultsDelaySeconds - ConquerStartSeconds));
-                    if (progress > 0f)
-                    {
-                        _fluid.Conquer(_battle.winner, progress);
-                    }
-                }
-            }
-
-            _fluid.Step(Mathf.Clamp(fluidDt, 0f, MaxFluidDt), t);
-            _battleTicksSinceFluid = 0;
-            _pendingFluidSimDt = 0f;
-            _fluidWallAcc = 0f;
         }
 
         private void HandleHotkeys()
@@ -794,7 +659,7 @@ namespace Tide
             _stripBorderStyle.Draw(_stripRect, false, false, false, false);
 
             // Time mm:ss and seed readout.
-            int totalSec = Mathf.Max(0, Mathf.FloorToInt(_battle.winner < 0 ? _battle.time : _battle.winnerAt));
+            int totalSec = Mathf.Max(0, Mathf.FloorToInt((_battle.winner < 0 ? _battle.time : _battle.winnerAt) / BasePace));
             if (totalSec != _cachedSeconds || _seed != _cachedSeed)
             {
                 _cachedSeconds = totalSec;

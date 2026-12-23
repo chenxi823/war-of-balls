@@ -190,9 +190,15 @@ namespace Tide
             yield return new WaitForSecondsRealtime(2);
             if (!g._paused || before != g._battle.time || !g._sound.Muted) PlayCheck.Fail("Pause/mute");
             g.ActivateButton(BtnPause);
+            g.SetSpeedIndex(1);
+            yield return new WaitForSecondsRealtime(1);
+            float normal = g._battle.time - before;
+            before = g._battle.time;
             g.SetSpeedIndex(3);
             yield return new WaitForSecondsRealtime(1);
-            if (g._battle.time < before + 3) PlayCheck.Fail("Speed");
+            float fast = g._battle.time - before;
+            Debug.Log($"QA simulation seconds per real second 1x={normal:F3} 4x={fast:F3}");
+            if (Mathf.Abs(normal - .5f) > .1f || Mathf.Abs(fast - 2f) > .35f) PlayCheck.Fail("Speed");
             g.ActivateButton(BtnHide);
             double start = Time.realtimeSinceStartupAsDouble;
             g.ActivateButton(BtnRestart);

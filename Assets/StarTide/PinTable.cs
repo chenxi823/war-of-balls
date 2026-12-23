@@ -29,18 +29,17 @@ namespace Tide
         public double value;
     }
 
-    public sealed class PinTable
+    public sealed partial class PinTable
     {
         private const int TeamCount = 4;
         private const int InitialBallsPerTeam = 3;
         private const int SlotCount = 6;
-        private const int MaxThresholdDoublings = 10;
 
         private const float LeftWall = 21f;
         private const float RightWall = 351f;
         private const float TopWall = 25f;
         private const float BottomFloor = 423f;
-        private const float CenterX = 186f;
+        internal const float CenterX = 186f;
 
         private const float BeltOrigin = 20.5f;
         private const float BeltSpacing = 55f;
@@ -52,10 +51,11 @@ namespace Tide
         private const float Gravity = 200f;
         private const float MaxSpeed = 460f;
 
-        private const float CushionLeft = 158f;
-        private const float CushionRight = 214f;
-        private const float CushionTop = 202f;
-        private const float CushionBottom = 272f;
+        internal const float OuterWidth = 34f, MiddleWidth = 42f, InnerWidth = 46f;
+        private const float ChuteEdge = LeftWall + OuterWidth + MiddleWidth + InnerWidth;
+        internal const float CushionHalfWidth = CenterX - ChuteEdge - DividerRadius;
+        internal const float CushionTop = 202f;
+        internal const float CushionBottom = 277f;
         private const float BankUndersideMaxY = 293f;
 
         private const float LauncherX = 186f;
@@ -67,10 +67,15 @@ namespace Tide
         private const float SteadyLaunchInterval = 0.10f;
 
         private const double BaseValue = 16.0;
-        private const double MaxValue = 536870912.0;
-        private const double BaseThreshold = 8192.0;
-        private const double ThresholdRampSeconds = 125.0;
-        private const double MaxThreshold = 8388608.0;
+        // The same face value occupies less room as the match progresses.
+        // Physical size and aerodynamic weight have independent time scales.
+        private const float SizePeriod = 110f;
+        private const float WindPeriod = 108f;
+        // At this face value a marble receives half the available lift.
+        private const float LiftReference = 32768f;
+        private const double WindWarmup = 60.0;
+        private const float RadiusScale = 1.01f;
+        private const float MaxRadius = 21.75f;
         private const double GhostMinValue = 1000000.0;
         private const double GhostMaxValue = 26000000.0;
 
@@ -83,9 +88,8 @@ namespace Tide
             public float stuckTime;
             public float anchorTimer;
             public Vector2 anchorPos;
-            public int cushionSide;
-            public bool inCushion;
-            public bool cushionKicked;
+            public float valueSteps;
+            public float lift;
             public bool ghostBounced;
             public float impactCooldown;
             public float postBounceAge;
@@ -126,13 +130,57 @@ namespace Tide
             public bool isDividerTop;
         }
 
-        private struct SlotDef
+        // Clearance excludes the solid rails. The outer bank has one flat wall.
+        internal readonly struct SlotDef
         {
-            public float left;
-            public float right;
-            public Vector2 mouth;
-            public double multiplier;
-            public float pipeDuration;
+            internal readonly float left, right, pipeDuration;
+            internal readonly Vector2 mouth, tip, foot, outerFoot;
+            internal readonly int multiplier;
+            internal float Clearance => right - left - (multiplier == 8 ? 1 : 2) * DividerRadius;
+
+            internal SlotDef(float x, float width, float topY, float bottomY,
+                float outerY, float mouthY, int factor, float duration, bool mirror)
+            {
+                float outer = mirror ? RightWall - (x - LeftWall) : x;
+                float inner = outer + (mirror ? -width : width);
+                left = Mathf.Min(outer, inner);
+                right = Mathf.Max(outer, inner);
+                tip = new Vector2(inner, topY);
+                foot = new Vector2(inner, bottomY);
+                outerFoot = new Vector2(outer, outerY);
+                mouth = new Vector2((left + right) * .5f, mouthY);
+                multiplier = factor;
+                pipeDuration = duration;
+            }
+        }
+
+        // Rendering, physics and return paths all use the same geometry.
+        internal static readonly SlotDef[] Slots = BuildSlots();
+        private static readonly Capsule[] _capsules = BuildCapsules();
+
+        private static SlotDef[] BuildSlots()
+        {
+            const float outer = OuterWidth, middle = MiddleWidth;
+            const float x4 = LeftWall + outer, x2 = x4 + middle;
+            var slots = new SlotDef[SlotCount];
+            for (int side = 0; side < 2; side++)
+            {
+                bool mirror = side == 1;
+                slots[mirror ? 5 : 0] = new SlotDef(LeftWall, outer, 225, 287, 281, 255, 8, .78f, mirror);
+                slots[mirror ? 4 : 1] = new SlotDef(x4, middle, 234, 293, 287, 264, 4, .67f, mirror);
+                slots[mirror ? 3 : 2] = new SlotDef(x2, InnerWidth, 243, 293, 293, 271, 2, .56f, mirror);
+            }
+            return slots;
+        }
+
+        private static Capsule[] BuildCapsules()
+        {
+            var rails = new List<Capsule>(2 * SlotCount);
+            foreach (var slot in Slots)
+                rails.Add(new Capsule { a = slot.tip, b = slot.foot, r = DividerRadius, isDividerTop = true });
+            foreach (var slot in Slots)
+                rails.Add(new Capsule { a = slot.outerFoot, b = slot.foot, r = DividerRadius });
+            return rails.ToArray();
         }
 
         public readonly List<Marble> balls;
@@ -155,8 +203,6 @@ namespace Tide
         public Action<int, Vector2, int> Impact;
 
         private readonly System.Random _rng;
-        private readonly SlotDef[] _slots;
-        private readonly Capsule[] _capsules;
         private readonly bool[] _dead;
         private readonly List<BallMeta> _ballMeta;
         private readonly List<PipeMeta> _pipeMeta;
@@ -165,6 +211,9 @@ namespace Tide
         private readonly List<PendingImpact> _pendingImpacts;
 
         private double _elapsed;
+        private float _sizeShift;
+        private double _liftMass;
+        internal float WindProgress { get; private set; }
         private float _launcherPhase;
         private float _launchTimer;
         private int _initialPending;
@@ -180,13 +229,11 @@ namespace Tide
                 new Vector2(98f, 123f),
                 new Vector2(186f, 123f),
                 new Vector2(274f, 123f),
-                new Vector2(59f, 159f),
+                new Vector2(81f, 159f),
                 new Vector2(141f, 159f),
-                new Vector2(232f, 159f),
-                new Vector2(313f, 159f),
-                new Vector2(100f, 194f),
+                new Vector2(231f, 159f),
+                new Vector2(291f, 159f),
                 new Vector2(186f, 194f),
-                new Vector2(272f, 194f),
                 new Vector2(186f, 342f),
                 new Vector2(139f, 374f),
                 new Vector2(234f, 374f),
@@ -195,49 +242,6 @@ namespace Tide
             };
 
             flash = new float[pins.Length];
-
-            _slots = new[]
-            {
-                new SlotDef { left = 21f,  right = 65f,  mouth = new Vector2(42f, 255f),  multiplier = 8.0, pipeDuration = 0.78f },
-                new SlotDef { left = 65f,  right = 110f, mouth = new Vector2(88f, 264f),  multiplier = 4.0, pipeDuration = 0.67f },
-                new SlotDef { left = 110f, right = 156f, mouth = new Vector2(134f, 271f), multiplier = 2.0, pipeDuration = 0.56f },
-                new SlotDef { left = 216f, right = 262f, mouth = new Vector2(238f, 271f), multiplier = 2.0, pipeDuration = 0.56f },
-                new SlotDef { left = 262f, right = 307f, mouth = new Vector2(284f, 264f), multiplier = 4.0, pipeDuration = 0.67f },
-                new SlotDef { left = 307f, right = 351f, mouth = new Vector2(330f, 255f), multiplier = 8.0, pipeDuration = 0.78f }
-            };
-
-            _capsules = new[]
-            {
-                // Left dividers (rounded top tips at y=225/234/243)
-                new Capsule { a = new Vector2(65f, 225f),  b = new Vector2(65f, 287f),  r = DividerRadius, isDividerTop = true },
-                new Capsule { a = new Vector2(110f, 234f), b = new Vector2(110f, 293f), r = DividerRadius, isDividerTop = true },
-                new Capsule { a = new Vector2(156f, 243f), b = new Vector2(156f, 293f), r = DividerRadius, isDividerTop = true },
-
-                // Right dividers (mirrored)
-                new Capsule { a = new Vector2(216f, 243f), b = new Vector2(216f, 293f), r = DividerRadius, isDividerTop = true },
-                new Capsule { a = new Vector2(262f, 234f), b = new Vector2(262f, 293f), r = DividerRadius, isDividerTop = true },
-                new Capsule { a = new Vector2(307f, 225f), b = new Vector2(307f, 287f), r = DividerRadius, isDividerTop = true },
-
-                // Subtle funnel guide cheeks beneath divider tips (keeps max diameter 30 clear)
-                new Capsule { a = new Vector2(65f, 225f),  b = new Vector2(63f, 237f),  r = 1.6f, isDividerTop = false },
-                new Capsule { a = new Vector2(65f, 225f),  b = new Vector2(67f, 237f),  r = 1.6f, isDividerTop = false },
-                new Capsule { a = new Vector2(110f, 234f), b = new Vector2(108f, 246f), r = 1.6f, isDividerTop = false },
-                new Capsule { a = new Vector2(110f, 234f), b = new Vector2(112f, 246f), r = 1.6f, isDividerTop = false },
-                new Capsule { a = new Vector2(156f, 243f), b = new Vector2(154f, 255f), r = 1.6f, isDividerTop = false },
-                new Capsule { a = new Vector2(216f, 243f), b = new Vector2(218f, 255f), r = 1.6f, isDividerTop = false },
-                new Capsule { a = new Vector2(262f, 234f), b = new Vector2(260f, 246f), r = 1.6f, isDividerTop = false },
-                new Capsule { a = new Vector2(262f, 234f), b = new Vector2(264f, 246f), r = 1.6f, isDividerTop = false },
-                new Capsule { a = new Vector2(307f, 225f), b = new Vector2(305f, 237f), r = 1.6f, isDividerTop = false },
-                new Capsule { a = new Vector2(307f, 225f), b = new Vector2(309f, 237f), r = 1.6f, isDividerTop = false },
-
-                // Underside shields sealing multiplier banks from lower-zone rebounds
-                new Capsule { a = new Vector2(21f, 281f),  b = new Vector2(65f, 287f),  r = DividerRadius, isDividerTop = false },
-                new Capsule { a = new Vector2(65f, 287f),  b = new Vector2(110f, 293f), r = DividerRadius, isDividerTop = false },
-                new Capsule { a = new Vector2(110f, 293f), b = new Vector2(156f, 293f), r = DividerRadius, isDividerTop = false },
-                new Capsule { a = new Vector2(216f, 293f), b = new Vector2(262f, 293f), r = DividerRadius, isDividerTop = false },
-                new Capsule { a = new Vector2(262f, 293f), b = new Vector2(307f, 287f), r = DividerRadius, isDividerTop = false },
-                new Capsule { a = new Vector2(307f, 287f), b = new Vector2(351f, 281f), r = DividerRadius, isDividerTop = false }
-            };
 
             balls = new List<Marble>(64);
             pipes = new List<PipeLight>(64);
@@ -278,6 +282,12 @@ namespace Tide
             }
 
             _elapsed += dt;
+            _sizeShift = (float)(_elapsed / SizePeriod);
+            // Start with a light jet so small marbles can pay out early.
+            // Increase lift continuously as even high values become compact.
+            double windSteps = _elapsed / WindPeriod - 8.0 * Math.Exp(-_elapsed / WindWarmup);
+            _liftMass = LiftReference * Math.Pow(2.0, windSteps);
+            WindProgress = Mathf.Clamp01((float)((windSteps + 8.0) / 22.0));
             _pendingRedeems.Clear();
             _pendingImpacts.Clear();
 
@@ -334,7 +344,7 @@ namespace Tide
                 {
                     pipe.progress = 1f;
                     int team = pipe.team;
-                    double value = ClampValue(pipe.value);
+                    double value = pipe.value;
                     pipes.RemoveAt(i);
                     _pipeMeta.RemoveAt(i);
                     EnqueueLaunch(team, value);
@@ -365,14 +375,23 @@ namespace Tide
                 }
             }
 
-            double threshold = CurrentThreshold();
+            // Refresh in-flight marbles as well as marbles returning through a pipe.
+            for (int i = 0; i < balls.Count; ++i)
+            {
+                Marble m = balls[i];
+                if (m.ghost) continue;
+                BallMeta meta = _ballMeta[i];
+                m.radius = RadiusAt(meta.valueSteps, _sizeShift);
+                meta.lift = LiftFactor(m.value, _liftMass);
+                _ballMeta[i] = meta;
+            }
             int subSteps = dt > (1f / 180f) ? Mathf.CeilToInt(dt * 240f) : 1;
             if (subSteps > 8) subSteps = 8;
             float subDt = dt / subSteps;
 
             for (int step = 0; step < subSteps; step++)
             {
-                SimulateSubStep(subDt, threshold);
+                SimulateSubStep(subDt);
             }
 
             // Smooth prior trail point once per Step.
@@ -464,7 +483,7 @@ namespace Tide
             EnqueueLaunch(team, BaseValue);
         }
 
-        private void SimulateSubStep(float dt, double threshold)
+        private void SimulateSubStep(float dt)
         {
             for (int i = balls.Count - 1; i >= 0; i--)
             {
@@ -489,8 +508,7 @@ namespace Tide
                 }
                 else
                 {
-                    ApplyBalanceSteering(m, ref meta, dt, threshold);
-                    ApplyAirCushion(m, ref meta, dt, threshold);
+                    ApplyAirCushion(m, meta.lift, dt);
                 }
 
                 // Clamp speed to prevent tunneling or runaway energy.
@@ -625,7 +643,7 @@ namespace Tide
 
             if (!meta.ghostBounced && m.p.y < BankUndersideMaxY)
             {
-                // Steer smoothly through the center gap x=156..216.
+                // Steer smoothly through the center gap.
                 float desiredVx = Mathf.Clamp((CenterX - m.p.x) * 4.5f, -210f, 210f);
                 float steer = 6.5f * dt;
                 if (steer > 1f) steer = 1f;
@@ -642,100 +660,19 @@ namespace Tide
             }
         }
 
-        private void ApplyBalanceSteering(Marble m, ref BallMeta meta, float dt, double threshold)
+        // Finite work over the chute: slow arrivals can turn around while a fast
+        // marble of the same weight can carry its momentum through the airflow.
+        private static float LiftFactor(double value, double liftMass) =>
+            (float)(2.0 / (1.0 + value / liftMass));
+
+        private static void ApplyAirCushion(Marble m, float lift, float dt)
         {
-            bool isMax = m.value >= MaxValue;
-            if (!isMax && m.value < threshold * 16.0)
-            {
-                return;
-            }
-
-            if (m.p.y >= BankUndersideMaxY)
-            {
-                return;
-            }
-
-            float ageFactor = Mathf.Clamp01((meta.age - 1.5f) / 8.5f);
-            float gain = isMax ? Mathf.Lerp(2.2f, 6.2f, ageFactor) : Mathf.Lerp(0.9f, 2.8f, ageFactor);
-            float maxAccel = isMax ? Mathf.Lerp(150f, 360f, ageFactor) : Mathf.Lerp(65f, 165f, ageFactor);
-
-            float dx = CenterX - m.p.x;
-            float desiredVx = Mathf.Clamp(dx * 2.8f, -180f, 180f);
-            float accelX = Mathf.Clamp((desiredVx - m.v.x) * gain, -maxAccel, maxAccel);
-            m.v.x += accelX * dt;
-
-            if (isMax && meta.age > 5.0f && m.p.x > 160f && m.p.x < 212f && m.p.y > 194f && m.v.y < 140f)
-            {
-                m.v.y += 280f * dt;
-            }
-        }
-
-        private void ApplyAirCushion(Marble m, ref BallMeta meta, float dt, double threshold)
-        {
-            bool inside = m.p.x >= CushionLeft && m.p.x <= CushionRight &&
-                          m.p.y >= CushionTop && m.p.y <= CushionBottom;
-
-            if (!inside)
-            {
-                meta.inCushion = false;
-                meta.cushionKicked = false;
-                return;
-            }
-
-            if (!meta.inCushion)
-            {
-                meta.inCushion = true;
-                meta.cushionKicked = false;
-                if (Mathf.Abs(m.p.x - CenterX) > 2f)
-                {
-                    meta.cushionSide = m.p.x < CenterX ? -1 : 1;
-                }
-                else
-                {
-                    meta.cushionSide = _rng.Next(2) == 0 ? -1 : 1;
-                }
-            }
-
-            float depth = Mathf.Clamp01((m.p.y - CushionTop) / (CushionBottom - CushionTop));
-            float side = meta.cushionSide != 0 ? meta.cushionSide : 1f;
-
-            if (m.value < threshold)
-            {
-                // Strong upward + sideways rejection toward multiplier slots for ineligible balls.
-                m.v.y -= (720f + 1150f * depth) * dt;
-                m.v.x += side * (220f + 260f * depth) * dt;
-
-                if (m.p.y > CushionBottom - 10f && m.v.y > -180f)
-                {
-                    m.v.y = -Mathf.Max(Mathf.Abs(m.v.y), 210f);
-                    m.p.y = CushionBottom - 10f;
-                    m.v.x += side * 80f;
-                }
-                return;
-            }
-
-            // Eligible ball: occasionally kick away unless strongly steered (>=16x threshold or max).
-            if (m.value >= MaxValue)
-            {
-                // Max ball is guaranteed to pass center eventually once inside the cushion.
-                float pull = (CenterX - m.p.x) * 6.0f;
-                m.v.x += Mathf.Clamp(pull, -240f, 240f) * dt;
-                if (m.v.y < 120f) m.v.y += 220f * dt;
-                return;
-            }
-
-            if (!meta.cushionKicked && m.p.y >= CushionTop + 8f && m.p.y <= CushionBottom - 14f)
-            {
-                meta.cushionKicked = true;
-                double kickChance = m.value >= threshold * 16.0 ? 0.05 : 0.35;
-                if (m.value >= threshold * 64.0) kickChance = 0.0;
-
-                if (_rng.NextDouble() < kickChance)
-                {
-                    m.v.y = -NextRange(175f, 240f);
-                    m.v.x = side * NextRange(125f, 195f);
-                }
-            }
+            float x = (m.p.x - CenterX) / CushionHalfWidth;
+            if (Mathf.Abs(x) >= 1 || m.p.y <= CushionTop || m.p.y >= CushionBottom) return;
+            float depth = (m.p.y - CushionTop) / (CushionBottom - CushionTop);
+            float impulse = (480f + 680f * depth) * lift * (1f - .22f*x*x) * dt;
+            m.v.y -= impulse;
+            m.v.x += impulse * x * .28f;
         }
 
         private void UpdateAntiStuck(Marble m, ref BallMeta meta, float dt)
@@ -775,7 +712,7 @@ namespace Tide
                 else
                 {
                     m.v.x = kickSide * NextRange(90f, 145f);
-                    m.v.y = -NextRange(95f, 145f);
+                    m.v.y = -NextRange(150f, 205f);
                 }
             }
         }
@@ -948,15 +885,19 @@ namespace Tide
                     m.v.x += nx * impulse;
                     m.v.y += ny * impulse;
 
+                    // Rubber caps send marbles that hit the lip back into play.
+                    if (c.isDividerTop && t == 0 && ny < -.12f)
+                    {
+                        float extra = Mathf.Max(0, 200f + vn * restitution);
+                        m.v.x += nx * extra;
+                        m.v.y += ny * extra;
+                    }
+
                     // Prevent balls balancing atop multiplier dividers.
                     if (c.isDividerTop && t < 0.08f && ny < -0.65f)
                     {
                         float nudgeSide;
-                        if (m.value >= MaxValue)
-                        {
-                            nudgeSide = cx < CenterX ? 1f : -1f;
-                        }
-                        else if (Mathf.Abs(nx) > 0.05f)
+                        if (Mathf.Abs(nx) > 0.05f)
                         {
                             nudgeSide = nx > 0f ? 1f : -1f;
                         }
@@ -984,12 +925,12 @@ namespace Tide
 
             for (int s = 0; s < SlotCount; s++)
             {
-                SlotDef slot = _slots[s];
-                if (m.p.x >= slot.left && m.p.x <= slot.right)
+                SlotDef slot = Slots[s];
+                if (m.p.x >= slot.left && m.p.x <= slot.right && 2f*m.radius <= slot.Clearance)
                 {
                     if (m.p.y >= slot.mouth.y - 6f && m.p.y <= slot.mouth.y + 12f && m.v.y > -20f)
                     {
-                        double newValue = ClampValue(m.value * slot.multiplier);
+                        double newValue = m.value * slot.multiplier;
                         float duration = Mathf.Clamp(slot.pipeDuration + NextRange(-0.02f, 0.02f), 0.55f, 0.80f);
                         pipes.Add(new PipeLight
                         {
@@ -1091,8 +1032,8 @@ namespace Tide
 
         private void SpawnMarble(int team, double value, bool ghost, bool deferImpact)
         {
-            double clamped = ghost ? value : ClampValue(value);
-            float radius = RadiusForValue(clamped);
+            float steps = (float)Math.Log(value / BaseValue, 2.0);
+            float radius = RadiusAt(steps, _sizeShift);
 
             Vector2 dir;
             Vector2 pos;
@@ -1119,7 +1060,7 @@ namespace Tide
             balls.Add(new Marble
             {
                 team = team,
-                value = clamped,
+                value = value,
                 p = pos,
                 v = vel,
                 old = pos,
@@ -1133,9 +1074,7 @@ namespace Tide
                 stuckTime = 0f,
                 anchorTimer = 0f,
                 anchorPos = pos,
-                cushionSide = _rng.Next(2) == 0 ? -1 : 1,
-                inCushion = false,
-                cushionKicked = false,
+                valueSteps = steps,
                 ghostBounced = false,
                 impactCooldown = 0.04f,
                 postBounceAge = 0f
@@ -1162,7 +1101,7 @@ namespace Tide
             {
                 return;
             }
-            _queue.Add(new QueuedLaunch { team = team, value = ClampValue(value) });
+            _queue.Add(new QueuedLaunch { team = team, value = value });
         }
 
         private void QueueImpact(int team, Vector2 point, int kind, ref BallMeta meta)
@@ -1180,15 +1119,6 @@ namespace Tide
             return team < 0 || team >= TeamCount || _dead[team];
         }
 
-        private double CurrentThreshold()
-        {
-            int doublings = (int)(_elapsed / ThresholdRampSeconds);
-            if (doublings < 0) doublings = 0;
-            else if (doublings > MaxThresholdDoublings) doublings = MaxThresholdDoublings;
-            double value = BaseThreshold * (1 << doublings);
-            return value > MaxThreshold ? MaxThreshold : value;
-        }
-
         private Skill SkillAt(float x)
         {
             float u = x - BeltOrigin - offset;
@@ -1203,18 +1133,16 @@ namespace Tide
             return belt[idx];
         }
 
-        private static double ClampValue(double value)
+        // Smoothly compress the lower end so small labels remain legible. The
+        // largest diameter clears the central chute and the pegs below it,
+        // but not even the widest multiplier. Face value is never clipped.
+        private static float RadiusAt(float steps, float shift)
         {
-            if (value < BaseValue) return BaseValue;
-            if (value > MaxValue) return MaxValue;
-            return value;
-        }
-
-        private static float RadiusForValue(double value)
-        {
-            double clamped = ClampValue(value);
-            double t = (Math.Log(clamped, 2.0) - 4.0) / 25.0;
-            return 5f + (float)(t * 10.0);
+            float d = steps - shift;
+            float size = 5f + RadiusScale * .5f * (d + Mathf.Sqrt(d*d + 1f));
+            if (size <= 20f) return size;
+            float excess = size - 20f;
+            return 20f + excess / (1f + excess / (MaxRadius - 20f));
         }
 
         private float NextRange(float min, float max)
@@ -1223,3 +1151,4 @@ namespace Tide
         }
     }
 }
+

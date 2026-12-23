@@ -1,1138 +1,338 @@
-#pragma kernel ClearSim
-#pragma kernel Splat
-#pragma kernel AdvectVel
-#pragma kernel Curl
-#pragma kernel Vorticity
-#pragma kernel Divergence
-#pragma kernel Jacobi
-#pragma kernel Project
-#pragma kernel AdvectDyeAuxFlow
+#pragma kernel Reduce
+#pragma kernel BlurX
+#pragma kernel BlurY
+#pragma kernel SeedBoundary
+#pragma kernel Jump
 #pragma kernel Render
 
-struct SplatData
+int _Size, _Tick, _Stride;
+float4 _TrailSeconds;
+float4 _Guards[4], _Targets[4];
+StructuredBuffer<uint> _Cells;
+Texture2D<float4> _Coverage;
+SamplerState sampler_Coverage;
+Texture2D<float4> _Zones, _Sites, _Original;
+SamplerState sampler_Zones;
+RWTexture2D<float4> _Output;
+
+uint Owner(int2 p)
 {
-    float4 p0; // xy = pos [0,1] top-left origin (y down), zw = velocity (uv/sec)
-    float4 p1; // x = radius, y = power [0,1] this step, z = team (0..3), w = seed
-};
+    p = clamp(p, 0, _Size - 1);
+    return _Cells[p.y * _Size + p.x] & 7u;
+}
 
-struct RingData
+float4 Channel(uint owner)
 {
-    float4 p0; // xy = center [0,1] top-left origin (y down), z = radius (0..1.55), w = power [0,1]
-    float4 p1; // x = team (0..3), y = bandWidth (0.02..0.05), z = seed, w = unused
-};
+    return float4(owner == 1u, owner == 2u, owner == 3u, owner == 4u);
+}
 
-int _SimSize;
-int _SimMax;
-float _InvSimSize;
-int _OutSize;
-float _InvOutSize;
-
-float _Dt;
-float _TimeSec;
-float _FlowPeriod;
-int _ResetFlowA;
-int _ResetFlowB;
-
-float _VorticityStrength;
-float _VelDamping;
-float _CurlTurbStrength;
-float _MaxSpeed;
-float _PressureWarmStart;
-float _DyeDecay;
-float _CompRate;
-float _FrontSpeed;
-
-int _SplatCount;
-StructuredBuffer<SplatData> _Splats;
-int _RingCount;
-StructuredBuffer<RingData> _Rings;
-int _ConquerTeam;
-float _ConquerProgress;
-
-// Separate SRV (read) and UAV (write) float4 textures for strict DX11 compatibility
-Texture2D<float4> _VelRead;
-SamplerState sampler_VelRead;
-RWTexture2D<float4> _VelWrite;
-
-Texture2D<float4> _DivRead;
-RWTexture2D<float4> _DivWrite;
-
-Texture2D<float4> _PressureRead;
-RWTexture2D<float4> _PressureWrite;
-
-Texture2D<float4> _DyeRead;
-SamplerState sampler_DyeRead;
-RWTexture2D<float4> _DyeWrite;
-
-Texture2D<float4> _AuxRead;
-SamplerState sampler_AuxRead;
-RWTexture2D<float4> _AuxWrite;
-
-Texture2D<float4> _FlowRead;
-SamplerState sampler_FlowRead;
-RWTexture2D<float4> _FlowWrite;
-
-RWTexture2D<float4> _ImageWrite;
-
-static const float PI = 3.14159265;
-
-// -----------------------------------------------------------------------------
-// Hash & Analytical-Gradient Noise Helpers (DX11 deterministic, no sin() hash)
-// -----------------------------------------------------------------------------
-
-float Hash21(float2 p)
+float3 Pigment(float4 teams)
 {
-    float3 p3 = frac(float3(p.xyx) * 0.1031);
-    p3 += dot(p3, p3.yzx + 33.33);
-    return frac((p3.x + p3.y) * p3.z);
+    return teams.x * float3(1,.08,.313) + teams.y * float3(.11,1,.55)
+         + teams.z * float3(.16,.54,1) + teams.w * float3(1,.68,.16);
+}
+
+// Downsample team coverage for a broad, low-intensity glow. Ownership
+// and the actual one-cell outline remain at full resolution.
+[numthreads(8,8,1)]
+void Reduce(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= ((uint)_Size >> 2))) return;
+    int2 p = int2(id.xy) * 4;
+    float4 sum = 0;
+    [unroll] for (int y=0; y<4; ++y)
+    [unroll] for (int x=0; x<4; ++x)
+        sum += Channel(Owner(p + int2(x,y)));
+    _Output[id.xy] = sum / 16;
+}
+
+float4 Pair(float2 uv, float2 d)
+{
+    return _Coverage.SampleLevel(sampler_Coverage, uv+d, 0)
+         + _Coverage.SampleLevel(sampler_Coverage, uv-d, 0);
+}
+
+float4 Blur(int2 p, float2 axis)
+{
+    float2 uv = (float2(p)+.5) * (4.0 / _Size);
+    // Keep the visible front close to where bullets actually start spending HP.
+    float2 d = axis * (3.0 / _Size);
+    return _Coverage.Load(int3(p,0)) * 0.080082716
+        + Pair(uv,d*1.485004) * 0.152422636
+        + Pair(uv,d*3.465057) * 0.125042694
+        + Pair(uv,d*5.445221) * 0.087553065
+        + Pair(uv,d*7.425557) * 0.052321914
+        + Pair(uv,d*9.406127) * 0.026686282
+        + Pair(uv,d*11.386986) * 0.011616509
+        + Pair(uv,d*13.368188) * 0.004315541;
+}
+
+[numthreads(8,8,1)]
+void BlurX(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= ((uint)_Size >> 2))) return;
+    _Output[id.xy] = Blur(id.xy,float2(1,0));
+}
+
+[numthreads(8,8,1)]
+void BlurY(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= ((uint)_Size >> 2))) return;
+    int2 p = id.xy;
+    float4 broad = Blur(p,float2(0,1));
+    float4 detail = _Original.Load(int3(p,0));
+    // Preserve small variations along the rim without drawing parallel
+    // outlines around every single cell of a machine-gun track.
+    _Output[p] = broad * (.968 + .064 * detail);
 }
 
 float2 Hash22(float2 p)
 {
-    float3 p3 = frac(float3(p.xyx) * float3(0.1031, 0.1030, 0.0973));
-    p3 += dot(p3, p3.yzx + 33.33);
-    return frac((p3.xx + p3.yz) * p3.zy);
+    float3 q = frac(p.xyx * float3(.1031,.1030,.0973));
+    q += dot(q,q.yzx + 33.33);
+    return frac((q.xx+q.yz)*q.zy);
 }
 
-float ValueNoise(float2 p)
+float2 Noise(float2 p)
 {
-    float2 i = floor(p);
-    float2 f = frac(p);
-    float2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-
-    float a = Hash21(i);
-    float b = Hash21(i + float2(1.0, 0.0));
-    float c = Hash21(i + float2(0.0, 1.0));
-    float d = Hash21(i + float2(1.0, 1.0));
-
-    return lerp(lerp(a, b, u.x), lerp(c, d, u.x), u.y);
+    float2 i = floor(p), f = frac(p);
+    f = f*f*(3-2*f);
+    return lerp(lerp(Hash22(i),Hash22(i+float2(1,0)),f.x),
+                lerp(Hash22(i+float2(0,1)),Hash22(i+1),f.x),f.y) - .5;
 }
 
-// Returns float3(value, dValue/dx, dValue/dy)
-float3 ValueNoiseGrad(float2 p)
+float Peak(float4 v) { return max(max(v.x,v.y),max(v.z,v.w)); }
+
+static const float NeutralThreshold = .26;
+
+uint Land(float4 c)
 {
-    float2 i = floor(p);
-    float2 f = frac(p);
-
-    float2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-    float2 du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
-
-    float a = Hash21(i);
-    float b = Hash21(i + float2(1.0, 0.0));
-    float c = Hash21(i + float2(0.0, 1.0));
-    float d = Hash21(i + float2(1.0, 1.0));
-
-    float k1 = b - a;
-    float k2 = c - a;
-    float k3 = a - b - c + d;
-
-    float val = a + k1 * u.x + k2 * u.y + k3 * u.x * u.y;
-    float2 grad = float2(k1 + k3 * u.y, k2 + k3 * u.x) * du;
-    return float3(val, grad);
+    float best = Peak(c);
+    if (best < NeutralThreshold) return 0u;
+    return c.x == best ? 1u : c.y == best ? 2u : c.z == best ? 3u : 4u;
 }
 
-float2 CurlNoise(float2 p)
+int2 Tile(int2 p) { return clamp(p,0,(_Size >> 2)-1); }
+
+[numthreads(8,8,1)]
+void SeedBoundary(uint3 id : SV_DispatchThreadID)
 {
-    float3 n = ValueNoiseGrad(p);
-    return float2(n.z, -n.y);
-}
-
-float2 SafeNormalize(float2 v)
-{
-    return v * rsqrt(max(dot(v, v), 1e-8));
-}
-
-float3 SafeNormalize3(float3 v)
-{
-    return v * rsqrt(max(dot(v, v), 1e-8));
-}
-
-float2 BacktraceRK2(float2 uv, float dt)
-{
-    float halfTex = 0.5 * _InvSimSize;
-    float2 v0 = _VelRead.SampleLevel(sampler_VelRead, uv, 0).xy;
-    float2 midUV = clamp(uv - 0.5 * dt * v0, halfTex, 1.0 - halfTex);
-    float2 v1 = _VelRead.SampleLevel(sampler_VelRead, midUV, 0).xy;
-    return clamp(uv - dt * v1, halfTex, 1.0 - halfTex);
-}
-
-int2 ClampSim(int2 c)
-{
-    return clamp(c, int2(0, 0), int2(_SimMax, _SimMax));
-}
-
-float4 TeamOneHot(int team)
-{
-    return float4(
-        team == 0 ? 1.0 : 0.0,
-        team == 1 ? 1.0 : 0.0,
-        team == 2 ? 1.0 : 0.0,
-        team == 3 ? 1.0 : 0.0
-    );
-}
-
-// -----------------------------------------------------------------------------
-// Kernel 0: ClearSim
-// -----------------------------------------------------------------------------
-[numthreads(8, 8, 1)]
-void ClearSim(uint3 id : SV_DispatchThreadID)
-{
-    if (id.x >= (uint)_SimSize || id.y >= (uint)_SimSize)
-        return;
-
-    float4 zero = float4(0.0, 0.0, 0.0, 0.0);
-    _VelWrite[id.xy] = zero;
-    _DivWrite[id.xy] = zero;
-    _PressureWrite[id.xy] = zero;
-    _DyeWrite[id.xy] = zero;
-    _AuxWrite[id.xy] = zero;
-    _FlowWrite[id.xy] = zero;
-}
-
-// -----------------------------------------------------------------------------
-// Kernel 1: Splat + Expanding Storm Rings + Conquer Flood
-//           (16x16 tiled groupshared bitmask culling, strictly R/W separate)
-// -----------------------------------------------------------------------------
-groupshared uint gsMask[4];
-groupshared uint gsRingMask;
-
-[numthreads(16, 16, 1)]
-void Splat(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint groupIndex : SV_GroupIndex)
-{
-    if (groupIndex < 4u)
-        gsMask[groupIndex] = 0u;
-    else if (groupIndex == 4u)
-        gsRingMask = 0u;
-    GroupMemoryBarrierWithGroupSync();
-
-    float pad = 0.5 * _InvSimSize;
-    float2 tileMin = float2(gid.xy * 16u) * _InvSimSize - pad;
-    float2 tileMax = float2(gid.xy * 16u + 16u) * _InvSimSize + pad;
-
-    uint sCount = min((uint)_SplatCount, 128u);
-    for (uint i = groupIndex; i < sCount; i += 256u)
+    if (any(id.xy >= ((uint)_Size >> 2))) return;
+    int2 p = id.xy;
+    float4 c = _Zones.Load(int3(p,0));
+    uint owner = Land(c);
+    const int2 offsets[4] = { int2(1,0),int2(0,1),int2(-1,0),int2(0,-1) };
+    // Store the sub-texel location of the neighbouring colour transition.
+    float4 site = float4(0,0,0,0);
+    [unroll] for (int i = 0; i < 4; ++i)
     {
-        SplatData s = _Splats[i];
-        float2 p = s.p0.xy;
-        float rMax = s.p1.x * 1.24;
-        float2 closest = clamp(p, tileMin, tileMax);
-        float2 diff = p - closest;
-        if (dot(diff, diff) <= rMax * rMax)
-        {
-            InterlockedOr(gsMask[i >> 5], 1u << (i & 31u));
-        }
+        int2 d = offsets[i];
+        float4 other = _Zones.Load(int3(Tile(p+d),0));
+        uint rival = Land(other);
+        if (owner == rival) continue;
+        float4 mask = Channel(owner) - Channel(rival);
+        float threshold = rival == 0u ? NeutralThreshold : (owner == 0u ? -NeutralThreshold : 0);
+        float fraction = saturate((dot(c,mask) - threshold) / max(.00001,dot(c-other,mask)));
+        bool contested = owner != 0u && rival != 0u;
+        // Dim the wide halo around hairline incursions and small islands.
+        // The boundary itself still follows the changing colour weights.
+        float4 dx = _Zones.Load(int3(Tile(p+int2(4,0)),0)) - _Zones.Load(int3(Tile(p-int2(4,0)),0));
+        float4 dy = _Zones.Load(int3(Tile(p+int2(0,4)),0)) - _Zones.Load(int3(Tile(p-int2(0,4)),0));
+        float contrast = length(float2(dot(dx,mask),dot(dy,mask)));
+        float weight = contested ? .44+.56*smoothstep(.14,.90,contrast) : .42;
+        if (weight > site.z) site = float4(float2(p)+.5 + fraction*d, weight, 1);
+    }
+    _Output[p] = site;
+}
+
+// Jump flooding computes a bounded distance transform in six short passes.
+[numthreads(8,8,1)]
+void Jump(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= ((uint)_Size >> 2))) return;
+    int2 p = id.xy;
+    float4 best = 0;
+    float shortest = 4096;
+    [unroll] for (int y=-1; y<=1; ++y)
+    [unroll] for (int x=-1; x<=1; ++x)
+    {
+        float4 site = _Sites.Load(int3(Tile(p + int2(x,y)*_Stride),0));
+        float2 delta = site.xy - (float2(p)+.5);
+        float d2 = dot(delta,delta);
+        if (site.w > 0 && d2 < shortest) { shortest = d2; best = site; }
+    }
+    _Output[p] = best;
+}
+
+float2 EdgeSample(int2 tile, float2 pos)
+{
+    float4 s = _Sites.Load(int3(Tile(tile),0));
+    return s.w > 0 ? float2(length(pos-s.xy*4),s.z) : float2(300,0);
+}
+
+float3 Territory(float2 pos, out uint team, out float3 tint, out float rim)
+{
+    // The displacement is fixed in world space, not screen-space shimmer.
+    float2 flow = Noise(pos*.042)*7 + Noise(pos*.105)*5 + Noise(pos*.24)*2;
+    float2 q = pos + flow;
+    float4 amount = _Zones.SampleLevel(sampler_Zones,q/_Size,0);
+    team = Land(amount);
+    tint = Pigment(Channel(team));
+    float2 tile = q*.25-.5;
+    int2 c = int2(floor(tile));
+    float2 f = frac(tile);
+    float2 measure = lerp(
+        lerp(EdgeSample(c,q), EdgeSample(c+int2(1,0),q),f.x),
+        lerp(EdgeSample(c+int2(0,1),q), EdgeSample(c+int2(1,1),q),f.x),f.y);
+    float d = measure.x;
+    float strength = measure.y;
+    float2 broad = Noise(pos*.014);
+    float depth = d / (.94+.38*broad.x);
+    float light = .32*exp(-depth*.037)
+                + .14*(1-smoothstep(7,15,depth))
+                + .13*(1-smoothstep(19,29,depth))
+                + .072*(1-smoothstep(39,48,depth))
+                + .038*(1-smoothstep(68,80,depth));
+    rim = (1-smoothstep(.7,5,depth))*strength;
+    float3 bg = float3(.014,.038,.068);
+    if (team == 0) return bg + Pigment(amount)*.21;
+    // The interior keeps a dark jewel tint even after the last trail dies.
+    float3 base = tint * (.104 + .011*broad.y) + float3(.016,.016,.022);
+    float3 edge = tint * (light*strength + .22*rim);
+    edge += (tint*.5+.5) * (.34*rim + .089*strength*exp(-d*.079));
+    return base + edge;
+}
+
+// Only the soft field is filtered. A real incursion can be one cell wide
+// and must keep its own colour even when the surrounding field is brighter.
+float3 GuardDetail(float2 pos, uint owner, uint field, float3 col)
+{
+    // Guard circles stay within their home quadrants.
+    uint t = (pos.x >= _Size*.5 ? 1u : 0u) + (pos.y >= _Size*.5 ? 2u : 0u);
+    float3 guard = _Guards[t].xyz;
+    float2 d = pos - guard.xy;
+    if (guard.z < 0) return col;
+    float beyond = length(d) - sqrt(guard.z);
+    const float feather = 12;
+    if (beyond >= feather) return col;
+
+    uint home = t + 1u;
+    bool enemy = owner != 0u && owner != home;
+    if (owner != field && (enemy || (field != 0u && field != home)))
+    {
+        float3 dye = Pigment(Channel(owner));
+        // Keep the field's light gradient across narrow strips of land.
+        float light = saturate(max(max(col.r,col.g),col.b));
+        float3 exact = enemy ? dye*(.50 + .30*light) + .03 :
+                       owner == home ? dye*(.16 + .42*light) + .02 : float3(.014,.038,.068);
+        // Merge back into the normal soft outline only outside the circle.
+        col = lerp(exact, col, smoothstep(0, feather, beyond));
     }
 
-    uint rCount = min((uint)_RingCount, 16u);
-    if (groupIndex < rCount)
+    // A small coloured glint keeps the active cell legible after downscaling.
+    // Its position and colour come from the post-impact grid on this tick.
+    float3 target = _Targets[t].xyz;
+    float2 delta = pos - target.xy;
+    float dd = dot(delta,delta);
+    if (target.z > 0 && dd < 100)
     {
-        RingData r = _Rings[groupIndex];
-        float2 rp = r.p0.xy;
-        float radius = r.p0.z;
-        float bandPad = r.p1.y * 0.9 + 0.048;
-
-        float2 closest = clamp(rp, tileMin, tileMax);
-        float dMin = length(rp - closest);
-        float2 farCorner = float2(
-            abs(rp.x - tileMin.x) > abs(rp.x - tileMax.x) ? tileMin.x : tileMax.x,
-            abs(rp.y - tileMin.y) > abs(rp.y - tileMax.y) ? tileMin.y : tileMax.y
-        );
-        float dMax = length(rp - farCorner);
-
-        if (dMax >= max(radius - bandPad, 0.0) && dMin <= (radius + bandPad))
-        {
-            InterlockedOr(gsRingMask, 1u << groupIndex);
-        }
+        float3 hue = Pigment(Channel((uint)target.z));
+        float glow = .48 * exp(-dd*.048);
+        col = lerp(col, hue, glow);
+        col = lerp(col, hue + .07, 1-smoothstep(1, 9, dd));
     }
-    GroupMemoryBarrierWithGroupSync();
-
-    if (id.x >= (uint)_SimSize || id.y >= (uint)_SimSize)
-        return;
-
-    float4 velData = _VelRead.Load(int3(id.xy, 0));
-    float4 dye = _DyeRead.Load(int3(id.xy, 0));
-    float4 aux = _AuxRead.Load(int3(id.xy, 0));
-
-    uint anySplat = gsMask[0] | gsMask[1] | gsMask[2] | gsMask[3];
-    uint anyRing = gsRingMask;
-
-    if (anySplat != 0u || anyRing != 0u || _ConquerProgress > 0.0)
-    {
-        float2 uv = (float2(id.xy) + 0.5) * _InvSimSize;
-        float2 vel = velData.xy;
-        float maxSpd = max(_MaxSpeed, 0.5);
-
-        // --- A. Point splats (Add) ---
-        if (anySplat != 0u)
-        {
-            [unroll]
-            for (uint w = 0u; w < 4u; w++)
-            {
-                uint mask = gsMask[w];
-                while (mask != 0u)
-                {
-                    uint bit = firstbitlow(mask);
-                    mask &= (mask - 1u);
-                    uint idx = (w << 5) + bit;
-
-                    SplatData s = _Splats[idx];
-                    float2 p = s.p0.xy;
-                    float2 sVel = s.p0.zw;
-                    float radius = s.p1.x;
-                    float power = s.p1.y;
-                    int team = clamp((int)round(s.p1.z), 0, 3);
-                    float seed = s.p1.w;
-
-                    float2 delta = uv - p;
-                    float rMax = radius * 1.24;
-                    float distSq = dot(delta, delta);
-                    if (distSq >= rMax * rMax)
-                        continue;
-
-                    float dist = sqrt(distSq);
-                    float normD = dist / max(radius, 1e-4);
-
-                    // Cohesive organic edge ruffle (gentle, avoids shredded islands)
-                    float2 dirN = delta * rsqrt(max(distSq, 1e-8));
-                    float lobe = 0.90 + 0.18 * ValueNoise(dirN * 2.4 + float2(seed * 17.3, seed * 7.9) + uv * 5.5);
-                    float dEff = normD / lobe;
-
-                    float core = saturate(1.0 - dEff);
-                    core = core * core * (3.0 - 2.0 * core);
-                    float dyeMask = core * step(dEff, 1.0);
-
-                    float vFall = saturate(1.0 - normD / 1.20);
-                    vFall = vFall * vFall * (3.0 - 2.0 * vFall);
-
-                    // Calm cohesive velocity blending (prevents whipping dye into thin hooks)
-                    float sSpeed = length(sVel);
-                    float vBlend = saturate(vFall * (0.20 + 0.36 * power));
-                    vel = lerp(vel, sVel * 0.85, vBlend);
-
-                    // Subtle swirl curl for silk ribbon eddies
-                    float swirlSign = (seed > 0.5) ? 1.0 : -1.0;
-                    float2 tang = float2(-dirN.y, dirN.x) * swirlSign;
-                    vel += tang * (vFall * (0.014 + 0.042 * sSpeed) * (0.3 + 0.7 * power));
-
-                    float spd = length(vel);
-                    if (spd > maxSpd)
-                        vel *= maxSpd / spd;
-
-                    if (power > 0.0 && dyeMask > 0.0)
-                    {
-                        float addAmt = power * dyeMask;
-                        float4 teamMask = TeamOneHot(team);
-
-                        float ownBefore = dot(dye, teamMask);
-                        float enemyBefore = (dye.x + dye.y + dye.z + dye.w) - ownBefore;
-
-                        float displace = exp(-addAmt * 2.8);
-                        dye = dye * (teamMask + (1.0 - teamMask) * displace);
-
-                        float newOwn = saturate(ownBefore + addAmt * (1.0 - ownBefore * 0.18) * 1.12);
-                        dye = dye * (1.0 - teamMask) + teamMask * newOwn;
-
-                        // Smooth silk fiber seed (NO blocky floor() cells!)
-                        float grain = ValueNoise(uv * 28.0 + sVel * 1.2 + float2(seed * 19.1, seed * 11.3));
-                        float ridge = 1.0 - abs(2.0 * grain - 1.0);
-                        aux.x = lerp(aux.x, ridge, saturate(dyeMask * (0.26 + 0.36 * power)));
-
-                        // Smooth glint-potential energy (rendered as crisp 1px dots in Render)
-                        float glintHint = dyeMask * (0.14 + 0.38 * saturate(sSpeed * 0.9) + 0.25 * saturate(enemyBefore * 2.0));
-                        aux.y = saturate(aux.y + glintHint * 0.45);
-
-                        // Foam crest mainly on actual team collision, mild on fast wake
-                        float collisionBoost = saturate(enemyBefore * 2.4) * addAmt * 1.15;
-                        float wakeBoost = saturate(sSpeed * 0.55) * addAmt * 0.16;
-                        aux.z = saturate(aux.z + collisionBoost + wakeBoost);
-
-                        // Restrained freshness heat
-                        aux.w = max(aux.w, saturate(dyeMask * (0.22 + 0.42 * power)));
-                    }
-                }
-            }
-        }
-
-        // --- B. Expanding storm rings (Ring): annular rough band, outward push, NO center deposit ---
-        if (anyRing != 0u)
-        {
-            uint rMask = anyRing;
-            while (rMask != 0u)
-            {
-                uint bit = firstbitlow(rMask);
-                rMask &= (rMask - 1u);
-
-                RingData r = _Rings[bit];
-                float2 rp = r.p0.xy;
-                float radius = r.p0.z;
-                float power = r.p0.w;
-                int team = clamp((int)round(r.p1.x), 0, 3);
-                float bandW = r.p1.y; // 0.026..0.048
-                float seed = r.p1.z;
-
-                float2 delta = uv - rp;
-                float dist = length(delta);
-
-                // Strictly protect empty interior of expanding ring
-                if (radius > 0.06 && dist < radius - bandW - 0.045)
-                    continue;
-
-                float2 dirN = (dist > 1e-4) ? (delta / dist) : float2(1.0, 0.0);
-
-                // Continuous rough edge perturbation along circumference (no atan seam)
-                float n1 = ValueNoise(dirN * 5.2 + float2(seed * 23.1, seed * 9.7) + float2(_TimeSec * 0.28, -_TimeSec * 0.22));
-                float n2 = ValueNoise(dirN * 12.5 + uv * 9.0 + float2(-seed * 11.4, seed * 17.9));
-                float roughOffset = (n1 - 0.5) * 0.036 + (n2 - 0.5) * 0.015;
-                float roughRadius = radius + roughOffset;
-
-                float sd = dist - roughRadius;
-                float outerHalf = bandW * 0.45;
-                float innerHalf = bandW * 0.85;
-                if (sd > outerHalf || sd < -innerHalf)
-                    continue;
-
-                // Sharp luminous leading edge, softer trailing skirt, zero center fill
-                float lead = smoothstep(outerHalf, 0.0, sd);
-                float trail = smoothstep(-innerHalf, 0.0, sd);
-                float ringMask = (sd >= 0.0) ? lead : trail;
-                ringMask = ringMask * ringMask * (3.0 - 2.0 * ringMask);
-                if (radius > 0.045)
-                    ringMask *= smoothstep(radius * 0.35, radius * 0.58, dist);
-
-                if (ringMask > 0.001)
-                {
-                    float4 teamMask = TeamOneHot(team);
-                    float addAmt = saturate(power * ringMask * 1.40);
-
-                    // Strong enemy overwrite along wave front
-                    float displace = exp(-addAmt * 5.2);
-                    dye = dye * (teamMask + (1.0 - teamMask) * displace);
-
-                    float ownBefore = dot(dye, teamMask);
-                    float newOwn = saturate(ownBefore + addAmt * 1.18);
-                    dye = dye * (1.0 - teamMask) + teamMask * newOwn;
-
-                    // Outward radial shock force (capped gently by maxSpd)
-                    vel += dirN * ((0.24 + 0.52 * power) * ringMask);
-                    float spd = length(vel);
-                    if (spd > maxSpd)
-                        vel *= maxSpd / spd;
-
-                    // Crisp glowing leading arc foam + glint potential
-                    float edgeCrest = saturate(1.0 - abs(sd) / max(outerHalf * 0.9, 0.008));
-                    aux.z = saturate(max(aux.z, edgeCrest * (0.55 + 0.35 * power)));
-                    aux.y = saturate(aux.y + edgeCrest * 0.48 * power);
-                    aux.w = max(aux.w, ringMask * 0.55);
-                }
-            }
-        }
-
-        // --- C. Winner Conquer flood (0..1 -> 100% arena coverage) ---
-        if (_ConquerProgress > 0.0)
-        {
-            int cTeam = clamp(_ConquerTeam, 0, 3);
-            float4 teamMask = TeamOneHot(cTeam);
-            float prog = saturate(_ConquerProgress);
-
-            if (prog >= 0.999)
-            {
-                dye = teamMask;
-                aux.z *= 0.25;
-                aux.w *= 0.35;
-            }
-            else
-            {
-                float2 corner = float2((cTeam & 1) != 0 ? 0.87 : 0.13, (cTeam >= 2) ? 0.87 : 0.13);
-                float dCorner = length(uv - corner) / 1.26;
-                float n = ValueNoise(uv * 5.5 + float2(cTeam * 3.7, 1.3)) * 0.18 +
-                          ValueNoise(uv * 13.5 + float2(-2.1, cTeam * 5.1)) * 0.07;
-                float wave = dCorner + (n - 0.125) * 0.65;
-                float front = lerp(-0.18, 1.28, prog);
-
-                float mask = smoothstep(front + 0.09, front - 0.09, wave);
-                float rim = smoothstep(0.11, 0.0, abs(wave - front)) * (1.0 - smoothstep(0.92, 1.0, prog));
-
-                dye = lerp(dye, teamMask, mask);
-                if (mask > 0.01)
-                {
-                    float2 outDir = SafeNormalize(uv - corner);
-                    vel = lerp(vel, outDir * 0.45, mask * 0.25);
-                    aux.z = saturate(max(aux.z, rim * 0.72));
-                    aux.y = saturate(aux.y + rim * 0.35);
-                    aux.w = max(aux.w, rim * 0.45);
-                }
-            }
-        }
-
-        velData.xy = vel;
-        velData.w = lerp(velData.w, length(vel), 0.35);
-    }
-
-    _VelWrite[id.xy] = velData;
-    _DyeWrite[id.xy] = dye;
-    _AuxWrite[id.xy] = aux;
-}
-
-// -----------------------------------------------------------------------------
-// Kernel 2: AdvectVel (RK2 backtrace + stronger damping + broad calm curl)
-// -----------------------------------------------------------------------------
-[numthreads(8, 8, 1)]
-void AdvectVel(uint3 id : SV_DispatchThreadID)
-{
-    if (id.x >= (uint)_SimSize || id.y >= (uint)_SimSize)
-        return;
-
-    float2 uv = (float2(id.xy) + 0.5) * _InvSimSize;
-    float2 backUV = BacktraceRK2(uv, _Dt);
-
-    float4 prev = _VelRead.SampleLevel(sampler_VelRead, backUV, 0);
-    float2 vel = prev.xy * exp(-_VelDamping * _Dt);
-
-    // Broad gentle curl swirl only inside active dye (no confetti breakup)
-    float4 dye = _DyeRead.SampleLevel(sampler_DyeRead, uv, 0);
-    float dyeSum = dye.x + dye.y + dye.z + dye.w;
-    float activeMask = smoothstep(0.05, 0.40, dyeSum);
-    float speed = length(vel);
-    if (activeMask > 0.001)
-    {
-        float2 c1 = CurlNoise(uv * 4.5 + float2(_TimeSec * 0.07, -_TimeSec * 0.05));
-        float2 c2 = CurlNoise(uv * 9.5 + float2(-_TimeSec * 0.10, _TimeSec * 0.08));
-        float2 turb = c1 * 0.72 + c2 * 0.28;
-        float amp = _CurlTurbStrength * activeMask * (0.35 + 0.85 * saturate(speed * 1.4));
-        vel += turb * (amp * _Dt);
-    }
-
-    float maxSpd = max(_MaxSpeed, 0.5);
-    float newSpd = length(vel);
-    if (newSpd > maxSpd)
-        vel *= maxSpd / newSpd;
-
-    _VelWrite[id.xy] = float4(vel, prev.z, prev.w);
-}
-
-// -----------------------------------------------------------------------------
-// Kernel 3: Curl (stores vorticity in _DivWrite.y)
-// -----------------------------------------------------------------------------
-[numthreads(8, 8, 1)]
-void Curl(uint3 id : SV_DispatchThreadID)
-{
-    if (id.x >= (uint)_SimSize || id.y >= (uint)_SimSize)
-        return;
-
-    int2 c = int2(id.xy);
-    float2 vL = _VelRead.Load(int3(ClampSim(c + int2(-1, 0)), 0)).xy;
-    float2 vR = _VelRead.Load(int3(ClampSim(c + int2( 1, 0)), 0)).xy;
-    float2 vT = _VelRead.Load(int3(ClampSim(c + int2( 0,-1)), 0)).xy;
-    float2 vB = _VelRead.Load(int3(ClampSim(c + int2( 0, 1)), 0)).xy;
-
-    float curl = 0.5 * ((vR.y - vL.y) - (vB.x - vT.x));
-    _DivWrite[id.xy] = float4(0.0, curl, 0.0, 0.0);
-}
-
-// -----------------------------------------------------------------------------
-// Kernel 4: Vorticity Confinement (softened for cohesive silky swirls)
-// -----------------------------------------------------------------------------
-[numthreads(8, 8, 1)]
-void Vorticity(uint3 id : SV_DispatchThreadID)
-{
-    if (id.x >= (uint)_SimSize || id.y >= (uint)_SimSize)
-        return;
-
-    int2 c = int2(id.xy);
-    float4 vC = _VelRead.Load(int3(c, 0));
-
-    float cL = abs(_DivRead.Load(int3(ClampSim(c + int2(-1, 0)), 0)).y);
-    float cR = abs(_DivRead.Load(int3(ClampSim(c + int2( 1, 0)), 0)).y);
-    float cT = abs(_DivRead.Load(int3(ClampSim(c + int2( 0,-1)), 0)).y);
-    float cB = abs(_DivRead.Load(int3(ClampSim(c + int2( 0, 1)), 0)).y);
-    float curlC = _DivRead.Load(int3(c, 0)).y;
-
-    float2 grad = float2(cR - cL, cB - cT);
-    float len = length(grad);
-    float2 n = (len > 1e-5) ? (grad / len) : float2(0.0, 0.0);
-
-    float2 force = float2(n.y, -n.x) * curlC * (_VorticityStrength * 16.0);
-    float fLen = length(force);
-    if (fLen > 0.55)
-        force *= 0.55 / fLen;
-
-    float2 vel = vC.xy + force * _Dt;
-    float maxSpd = max(_MaxSpeed, 0.5);
-    float spd = length(vel);
-    if (spd > maxSpd)
-        vel *= maxSpd / spd;
-
-    _VelWrite[id.xy] = float4(vel, curlC, vC.w);
-}
-
-// -----------------------------------------------------------------------------
-// Kernel 5: Divergence + Pressure Warm-Start
-// -----------------------------------------------------------------------------
-[numthreads(8, 8, 1)]
-void Divergence(uint3 id : SV_DispatchThreadID)
-{
-    if (id.x >= (uint)_SimSize || id.y >= (uint)_SimSize)
-        return;
-
-    int2 c = int2(id.xy);
-    float2 vL = _VelRead.Load(int3(ClampSim(c + int2(-1, 0)), 0)).xy;
-    float2 vR = _VelRead.Load(int3(ClampSim(c + int2( 1, 0)), 0)).xy;
-    float2 vT = _VelRead.Load(int3(ClampSim(c + int2( 0,-1)), 0)).xy;
-    float2 vB = _VelRead.Load(int3(ClampSim(c + int2( 0, 1)), 0)).xy;
-
-    if (c.x == 0) vL.x = -vR.x;
-    if (c.x == _SimMax) vR.x = -vL.x;
-    if (c.y == 0) vT.y = -vB.y;
-    if (c.y == _SimMax) vB.y = -vT.y;
-
-    float div = 0.5 * ((vR.x - vL.x) + (vB.y - vT.y));
-    float oldP = _PressureRead.Load(int3(c, 0)).x;
-    float warmP = clamp(oldP * _PressureWarmStart, -6.0, 6.0);
-
-    _DivWrite[id.xy] = float4(div, 0.0, 0.0, 0.0);
-    _PressureWrite[id.xy] = float4(warmP, 0.0, 0.0, 0.0);
-}
-
-// -----------------------------------------------------------------------------
-// Kernel 6: Jacobi Pressure Solver
-// -----------------------------------------------------------------------------
-[numthreads(8, 8, 1)]
-void Jacobi(uint3 id : SV_DispatchThreadID)
-{
-    if (id.x >= (uint)_SimSize || id.y >= (uint)_SimSize)
-        return;
-
-    int2 c = int2(id.xy);
-    float pL = _PressureRead.Load(int3(ClampSim(c + int2(-1, 0)), 0)).x;
-    float pR = _PressureRead.Load(int3(ClampSim(c + int2( 1, 0)), 0)).x;
-    float pT = _PressureRead.Load(int3(ClampSim(c + int2( 0,-1)), 0)).x;
-    float pB = _PressureRead.Load(int3(ClampSim(c + int2( 0, 1)), 0)).x;
-    float div = _DivRead.Load(int3(c, 0)).x;
-
-    float p = clamp(0.25 * (pL + pR + pT + pB - div), -6.0, 6.0);
-    _PressureWrite[id.xy] = float4(p, 0.0, 0.0, 0.0);
-}
-
-// -----------------------------------------------------------------------------
-// Kernel 7: Pressure Projection + Boundary Free-Slip Clamp
-// -----------------------------------------------------------------------------
-[numthreads(8, 8, 1)]
-void Project(uint3 id : SV_DispatchThreadID)
-{
-    if (id.x >= (uint)_SimSize || id.y >= (uint)_SimSize)
-        return;
-
-    int2 c = int2(id.xy);
-    float4 vC = _VelRead.Load(int3(c, 0));
-
-    float pL = _PressureRead.Load(int3(ClampSim(c + int2(-1, 0)), 0)).x;
-    float pR = _PressureRead.Load(int3(ClampSim(c + int2( 1, 0)), 0)).x;
-    float pT = _PressureRead.Load(int3(ClampSim(c + int2( 0,-1)), 0)).x;
-    float pB = _PressureRead.Load(int3(ClampSim(c + int2( 0, 1)), 0)).x;
-
-    float2 gradP = 0.5 * float2(pR - pL, pB - pT);
-    float2 vel = vC.xy - gradP;
-
-    if (c.x == 0) { vel.x = max(vel.x, 0.0) * 0.5; vel.y *= 0.94; }
-    if (c.x == _SimMax) { vel.x = min(vel.x, 0.0) * 0.5; vel.y *= 0.94; }
-    if (c.y == 0) { vel.y = max(vel.y, 0.0) * 0.5; vel.x *= 0.94; }
-    if (c.y == _SimMax) { vel.y = min(vel.y, 0.0) * 0.5; vel.x *= 0.94; }
-
-    float maxSpd = max(_MaxSpeed, 0.5);
-    float spd = length(vel);
-    if (spd > maxSpd)
-        vel *= maxSpd / spd;
-
-    float smoothSpd = lerp(vC.w, min(spd, maxSpd), saturate(_Dt * 7.0));
-    _VelWrite[id.xy] = float4(vel, vC.z, smoothSpd);
-}
-
-// -----------------------------------------------------------------------------
-// Kernel 8: Fused Advect Dye (hole prevention + cardinal front propagation
-//           ~0.015 UV/sec + 4-channel competition + very slow decay)
-//           + Smooth Aux + Dual-Phase Flow Map Coords
-// -----------------------------------------------------------------------------
-[numthreads(8, 8, 1)]
-void AdvectDyeAuxFlow(uint3 id : SV_DispatchThreadID)
-{
-    if (id.x >= (uint)_SimSize || id.y >= (uint)_SimSize)
-        return;
-
-    int2 c = int2(id.xy);
-    float2 uv = (float2(id.xy) + 0.5) * _InvSimSize;
-    float4 vC = _VelRead.Load(int3(c, 0));
-    float2 vel = vC.xy;
-    float curl = vC.z;
-    float speed = length(vel);
-
-    float halfTex = 0.5 * _InvSimSize;
-    float2 backUV = BacktraceRK2(uv, _Dt);
-
-    // Current pixel & 4 direct cardinal neighbors at CURRENT position (no advection tearing!)
-    float4 dHere = _DyeRead.Load(int3(c, 0));
-    float4 nL = _DyeRead.Load(int3(ClampSim(c + int2(-1, 0)), 0));
-    float4 nR = _DyeRead.Load(int3(ClampSim(c + int2( 1, 0)), 0));
-    float4 nT = _DyeRead.Load(int3(ClampSim(c + int2( 0,-1)), 0));
-    float4 nB = _DyeRead.Load(int3(ClampSim(c + int2( 0, 1)), 0));
-
-    // 1. Diffuse just across the grid scale so opposing fronts stay continuous.
-    float stepD = 1.0 * _InvSimSize;
-    float4 dC = _DyeRead.SampleLevel(sampler_DyeRead, backUV, 0);
-    float4 dL = _DyeRead.SampleLevel(sampler_DyeRead, clamp(backUV + float2(-stepD, 0.0), halfTex, 1.0 - halfTex), 0);
-    float4 dR = _DyeRead.SampleLevel(sampler_DyeRead, clamp(backUV + float2( stepD, 0.0), halfTex, 1.0 - halfTex), 0);
-    float4 dT = _DyeRead.SampleLevel(sampler_DyeRead, clamp(backUV + float2(0.0, -stepD), halfTex, 1.0 - halfTex), 0);
-    float4 dB = _DyeRead.SampleLevel(sampler_DyeRead, clamp(backUV + float2(0.0,  stepD), halfTex, 1.0 - halfTex), 0);
-
-    float4 dMin = min(dC, min(min(dL, dR), min(dT, dB)));
-    float4 dMax = max(dC, max(max(dL, dR), max(dT, dB)));
-    float4 dAvg = 0.25 * (dL + dR + dT + dB);
-    float4 dye = lerp(dC, dAvg, 0.30);
-    dye = max(dye, 0.0);
-
-    float4 dGradX = dR - dL;
-    float4 dGradY = dB - dT;
-    float boundaryGrad = sqrt(dot(dGradX, dGradX) + dot(dGradY, dGradY));
-
-    // 2. 4-channel winner-take-all competition (prevents muddy rainbow mixing)
-    float sumAdv = dye.x + dye.y + dye.z + dye.w;
-    float m1 = max(max(dye.x, dye.y), max(dye.z, dye.w));
-    float m2 = 0.0;
-    if (sumAdv > 1e-4)
-    {
-        float4 isMax = step(m1 - 1e-6, dye);
-        float maxCount = isMax.x + isMax.y + isMax.z + isMax.w;
-        if (maxCount > 1.5)
-        {
-            m2 = m1;
-        }
-        else
-        {
-            float4 others = dye * (1.0 - isMax);
-            m2 = max(max(others.x, others.y), max(others.z, others.w));
-        }
-
-        float4 rel = dye / max(m1, 1e-4);
-        float4 suppress = exp(-_Dt * _CompRate * (1.0 - rel * rel));
-        dye *= suppress;
-
-        float sumAfter = dye.x + dye.y + dye.z + dye.w;
-        float overlap = saturate(m2 / max(m1, 1e-4));
-        if (sumAfter > 1e-5 && overlap > 0.01)
-        {
-            float targetSum = min(sumAdv, 1.04);
-            float preserve = saturate(overlap * 2.2) * smoothstep(0.05, 0.25, sumAdv);
-            float boost = lerp(1.0, targetSum / sumAfter, preserve);
-            dye *= min(boost, 1.8);
-        }
-    }
-
-    // 3. Continuity guard: retain >= 88% of local previous total when advected total drops
-    //    (prevents swirl advection from ripping holes while still allowing full enemy overwrite)
-    float prevSum = dHere.x + dHere.y + dHere.z + dHere.w;
-    float curSum = dye.x + dye.y + dye.z + dye.w;
-    float minRetain = prevSum * 0.88;
-    if (prevSum > 1e-4 && curSum < minRetain)
-    {
-        float deficit = minRetain - curSum;
-        dye += dHere * (deficit / prevSum);
-        curSum = dye.x + dye.y + dye.z + dye.w;
-    }
-
-    // 4. Organic density-front propagation into empty space (~0.015 UV/sec even at zero velocity)
-    float sL = nL.x + nL.y + nL.z + nL.w;
-    float sR = nR.x + nR.y + nR.z + nR.w;
-    float sT = nT.x + nT.y + nT.z + nT.w;
-    float sB = nB.x + nB.y + nB.z + nB.w;
-
-    float4 nBest = nL;
-    float sBest = sL;
-    if (sR > sBest) { sBest = sR; nBest = nR; }
-    if (sT > sBest) { sBest = sT; nBest = nT; }
-    if (sB > sBest) { sBest = sB; nBest = nB; }
-
-    if (sBest > curSum + 1e-4 && curSum < 0.99)
-    {
-        float occCount = step(0.08, sL) + step(0.08, sR) + step(0.08, sT) + step(0.08, sB);
-
-        // Smooth animated growth modulation + mild concave boost -> rounded billowing fronts (no diamonds)
-        float gN = ValueNoise(uv * 9.5 + float2(_TimeSec * 0.06, -_TimeSec * 0.05)) * 0.68 +
-                   ValueNoise(uv * 19.0 + float2(-_TimeSec * 0.09, _TimeSec * 0.07)) * 0.32;
-        float growFactor = lerp(0.65, 1.35, gN) * (1.0 + 0.32 * max(occCount - 1.0, 0.0));
-
-        float pullRate = min(_Dt * (float)_SimSize * _FrontSpeed * growFactor, 0.65);
-        float delta = min(sBest, 1.0) - curSum;
-        float pull = max(delta, 0.0) * pullRate;
-        dye += (nBest / max(sBest, 1e-4)) * pull;
-    }
-
-    // 5. Very slow retention decay (no void-trim cutoff that starves advancing fronts!)
-    dye *= exp(-_DyeDecay * _Dt);
-    dye = clamp(dye, 0.0, 1.05);
-
-    float total = dye.x + dye.y + dye.z + dye.w;
-
-    // 6. Advect Aux (x = silk grain, y = smooth glint potential, z = billow foam, w = heat)
-    float4 aux = _AuxRead.SampleLevel(sampler_AuxRead, backUV, 0);
-    float4 flowPrev = _FlowRead.SampleLevel(sampler_FlowRead, backUV, 0);
-
-    float curlMag = saturate(abs(curl) * 12.0);
-    float silkDrive = saturate(speed * 0.55 + curlMag * 0.45) * smoothstep(0.08, 0.45, total);
-    if (silkDrive > 0.005)
-    {
-        float2 grainCoord = (uv + flowPrev.xy * 0.72) * 26.0 + float2(_TimeSec * 0.09, -_TimeSec * 0.07);
-        float newGrain = 1.0 - abs(2.0 * ValueNoise(grainCoord + float2(curl * 2.0, -curl * 1.6)) - 1.0);
-        aux.x = lerp(aux.x, newGrain, saturate(silkDrive * _Dt * 0.65));
-    }
-
-    // Tighten foam strictly to real competing fronts (prevents interior whiteout)
-    float contestOverlap = saturate(m2 / max(m1, 1e-4)) * smoothstep(0.08, 0.42, m1);
-    float frontEnergy = saturate(contestOverlap * 1.45 + saturate(boundaryGrad * 1.15) * contestOverlap * 0.45);
-    float shearFoam = saturate(curlMag * 0.25 + speed * 0.14) * smoothstep(0.18, 0.65, total) * 0.06;
-    aux.z = max(aux.z * exp(-_Dt * 1.65), saturate(frontEnergy * 0.85 + shearFoam));
-
-    // Smooth glint-potential energy (NO blocky floor() squares written into 512px buffer!)
-    aux.y = saturate(aux.y * exp(-_Dt * 0.65) + (frontEnergy * 0.55 + saturate(speed * 0.75) * 0.25) * smoothstep(0.10, 0.45, total) * _Dt * 1.3);
-
-    // Restrained freshness heat so dense interiors settle into dark rich velvet
-    aux.w = saturate(aux.w * exp(-_Dt * 0.90) + saturate(speed * 0.10 + frontEnergy * 0.25) * _Dt * 0.65);
-
-    // 7. Dual-phase advected flow-map displacements (zero static noise, zero phase pops)
-    float2 dispStep = uv - backUV;
-    float flowDecay = exp(-_Dt * 0.36);
-    float maxDisp = 0.24;
-
-    float2 dispA = (flowPrev.xy - dispStep) * flowDecay;
-    float2 dispB = (flowPrev.zw - dispStep) * flowDecay;
-
-    float lenA = length(dispA);
-    if (lenA > maxDisp) dispA *= maxDisp / lenA;
-    float lenB = length(dispB);
-    if (lenB > maxDisp) dispB *= maxDisp / lenB;
-
-    if (_ResetFlowA != 0) dispA = float2(0.0, 0.0);
-    if (_ResetFlowB != 0) dispB = float2(0.0, 0.0);
-
-    _DyeWrite[id.xy] = dye;
-    _AuxWrite[id.xy] = aux;
-    _FlowWrite[id.xy] = float4(dispA, dispB);
-}
-
-// -----------------------------------------------------------------------------
-// Silk-Smoke Evaluation (dense animated whorls, fine dusty contrast, analytical grad)
-// Returns float4(billowHeight, ridgeWisps, gradX, gradY)
-// -----------------------------------------------------------------------------
-float4 EvalSilkLayer(float2 p)
-{
-    // Smooth double curl warp produces unmistakable swirling silk whorls & velvet folds
-    float3 w1 = ValueNoiseGrad(p * 5.6 + float2(3.7, -5.1));
-    float3 w2 = ValueNoiseGrad(p * 5.6 + float2(-6.3, 8.9));
-    float2 warped = p + float2(w1.x - 0.5, w2.x - 0.5) * 0.19;
-    float2 cWarp = float2(w2.z - w1.y, w1.z - w2.y) * 0.022;
-    warped += cWarp;
-
-    static const float2x2 rot = float2x2(0.80, -0.60, 0.60, 0.80);
-
-    // Octave 1: broad sweeping cloud folds
-    float2 c0 = warped * 8.5;
-    float3 n0 = ValueNoiseGrad(c0);
-    float s0 = 2.0 * n0.x - 1.0;
-    float a0 = sqrt(s0 * s0 + 0.010);
-    float r0 = 1.0 - a0;
-    float2 g0 = n0.yz * (8.5 * (-2.0 * s0 / a0));
-
-    // Octave 2: crisp swirled silk ribbons / whorls
-    float2 c1 = mul(rot, warped * 18.5) + float2(11.3, 4.7);
-    float3 n1 = ValueNoiseGrad(c1);
-    float s1 = 2.0 * n1.x - 1.0;
-    float a1 = sqrt(s1 * s1 + 0.007);
-    float r1 = 1.0 - a1;
-    float2 r1g = float2(0.80 * n1.y + 0.60 * n1.z, -0.60 * n1.y + 0.80 * n1.z);
-    float2 g1 = r1g * (18.5 * (-2.0 * s1 / a1));
-
-    // Octave 3: fine micro-whorls & combed filaments
-    float2 c2 = mul(rot, c1 * 2.15) + float2(-7.1, 13.4);
-    float3 n2 = ValueNoiseGrad(c2);
-    float s2 = 2.0 * n2.x - 1.0;
-    float a2 = sqrt(s2 * s2 + 0.007);
-    float r2 = 1.0 - a2;
-
-    float folds = n0.x * 0.50 + n1.x * 0.32 + n2.x * 0.18;
-    float wisps = r0 * 0.40 + r1 * 0.38 + r2 * 0.22;
-    wisps = wisps * wisps;
-    float2 grad = (n0.yz * 0.48 + g0 * 0.036 + g1 * 0.018);
-    return float4(folds, wisps, grad.x, grad.y);
-}
-
-float EvalStarLayer(float2 uv, float scale, float densityCut, float twinkleRate, float seed)
-{
-    float2 gp = uv * scale + seed;
-    float2 cell = floor(gp);
-    float2 local = frac(gp);
-
-    float h = Hash21(cell + seed * 17.3);
-    if (h < densityCut)
-        return 0.0;
-
-    float2 jitter = Hash22(cell + seed * 41.7) * 0.56 + 0.22;
-    float d = length(local - jitter);
-    float core = saturate(1.0 - d * 6.0);
-    core = core * core * core;
-
-    float twinkle = 0.74 + 0.26 * sin(_TimeSec * twinkleRate + h * 187.3);
-    float brightness = smoothstep(densityCut, 0.9995, h);
-    return core * (0.28 + 0.88 * brightness) * twinkle;
-}
-
-// Sharp ~1px circular pinpoint glints on 1024x1024 (zero square artifacts!)
-float EvalPinpointFlecks(float2 p, float scale, float thresh, float dotScale, float seed)
-{
-    float2 gp = p * scale + seed;
-    float2 cell = floor(gp);
-    float2 local = frac(gp);
-
-    float h = Hash21(cell + seed * 13.7);
-    if (h < thresh)
-        return 0.0;
-
-    float2 jitter = Hash22(cell + seed * 29.1) * 0.50 + 0.25;
-    float d = length(local - jitter);
-    float dotVal = saturate(1.0 - d * dotScale);
-    dotVal *= dotVal;
-    float twinkle = 0.70 + 0.30 * sin(_TimeSec * 3.8 + h * 93.7);
-    return dotVal * smoothstep(thresh, 0.999, h) * twinkle;
-}
-
-// Deep, rich, saturated Gamma-space 4-stop ramps (velvet interiors like .ops/ref/517.jpg)
-float3 TeamRamp(int team, float shade, float foam)
-{
-    float3 darkVein, midCore, litSilk, crestFoam;
-    if (team == 0)
-    {
-        // Team 0: Deep Wine Crimson (upper left)
-        darkVein  = float3(0.16, 0.010, 0.032);
-        midCore   = float3(0.58, 0.042, 0.125);
-        litSilk   = float3(0.84, 0.155, 0.255);
-        crestFoam = float3(0.96, 0.60,  0.68);
-    }
-    else if (team == 1)
-    {
-        // Team 1: Deep Jade Emerald (upper right)
-        darkVein  = float3(0.008, 0.135, 0.072);
-        midCore   = float3(0.032, 0.48,  0.275);
-        litSilk   = float3(0.115, 0.73,  0.45);
-        crestFoam = float3(0.58,  0.93,  0.76);
-    }
-    else if (team == 2)
-    {
-        // Team 2: Deep Royal Sapphire (lower left)
-        darkVein  = float3(0.012, 0.042, 0.195);
-        midCore   = float3(0.042, 0.195, 0.66);
-        litSilk   = float3(0.135, 0.43,  0.88);
-        crestFoam = float3(0.58,  0.82,  0.98);
-    }
-    else
-    {
-        // Team 3: Deep Burnt Ochre / Golden Amber (lower right)
-        darkVein  = float3(0.18, 0.072, 0.008);
-        midCore   = float3(0.59, 0.295, 0.025);
-        litSilk   = float3(0.87, 0.56,  0.095);
-        crestFoam = float3(0.98, 0.85,  0.46);
-    }
-
-    float t1 = smoothstep(0.04, 0.52, shade);
-    float t2 = smoothstep(0.43, 0.87, shade);
-    float3 col = lerp(darkVein, midCore, t1);
-    col = lerp(col, litSilk, t2);
-    col = lerp(col, crestFoam, saturate(foam + .57*smoothstep(.69,1.03,shade)));
     return col;
 }
 
-float3 TeamCrestTint(int team)
+// A few soft glints drift through the coloured field. This is background
+// light only, masked by the local palette and independent of battle state.
+float3 Glints(float2 p, float3 tint)
 {
-    if (team == 0) return float3(0.98, 0.68, 0.74);
-    if (team == 1) return float3(0.62, 0.96, 0.80);
-    if (team == 2) return float3(0.64, 0.85, 1.00);
-    return float3(1.00, 0.88, 0.50);
+    float2 q = p / 230;
+    float2 h = Hash22(floor(q)+.357);
+    float t = frac(h.x*13.7 + _Tick*(.003+.0037*h.y));
+    float2 axis = float2(cos(6.283*h.x),sin(6.283*h.x));
+    float2 offset = (frac(q)-.5)*230 - axis*((t-.43)*176);
+    float along = dot(offset,axis);
+    float across = dot(offset,float2(-axis.y,axis.x));
+    float shaft = saturate(1+along/52) * exp(-across*across*1.28) * step(along,0);
+    float rr = dot(offset,offset);
+    float flare = exp(-rr*.31) + .25*exp(-rr*.008);
+    return tint * (.55*shaft+flare) * smoothstep(.23,.51,t)*(1-smoothstep(.60,.91,t))*h.y;
 }
 
-void GetTopTwoTeams(float4 d, out int t1, out float v1, out int t2, out float v2)
+float3 Stars(float2 pos, float3 tint, float rim)
 {
-    t1 = 0; v1 = d.x;
-    t2 = 1; v2 = d.y;
-    if (v2 > v1) { int ti = t1; t1 = t2; t2 = ti; float tv = v1; v1 = v2; v2 = tv; }
-
-    if (d.z > v1) { t2 = t1; v2 = v1; t1 = 2; v1 = d.z; }
-    else if (d.z > v2) { t2 = 2; v2 = d.z; }
-
-    if (d.w > v1) { t2 = t1; v2 = v1; t1 = 3; v1 = d.w; }
-    else if (d.w > v2) { t2 = 3; v2 = d.w; }
+    float2 uv = pos / 47;
+    float2 key = floor(uv);
+    float2 h = Hash22(key+71);
+    float2 delta = (frac(uv)-.19-.62*Hash22(key+1.94))*47;
+    float d2 = dot(delta,delta);
+    float pulse = .70+.30*sin(h.y*43+_Tick*(.013+.026*h.x));
+    float power = smoothstep(.44,.99,h.x) * pulse * .84;
+    float core = 1.28*exp(-d2*.54) + .14*exp(-d2*.105);
+    float3 shine = .36*exp(-d2*.018) * (tint + .17);
+    return power * (1+.41*rim) * (core*(.94+tint*.52) + shine);
 }
 
-// -----------------------------------------------------------------------------
-// Kernel 9: Render (1024x1024, Gamma display space, opaque alpha = 1.0,
-//                   Y-reversed write so top-left sim aligns with GUI.DrawTexture)
-// -----------------------------------------------------------------------------
-[numthreads(8, 8, 1)]
+float Thread(uint cell)
+{
+    return ((cell >> 6) & 15u) / 15.0;
+}
+
+float StormNeighbour(int2 p, uint team, inout float youngest)
+{
+    uint cell = _Cells[clamp(p.y,0,_Size-1)*_Size+clamp(p.x,0,_Size-1)];
+    if ((cell & 63u) != (team | 16u)) return 0;
+    youngest = min(youngest, max(0,_Tick-(int)(cell >> 10)) / 60.0);
+    return Thread(cell);
+}
+
+[numthreads(8,8,1)]
 void Render(uint3 id : SV_DispatchThreadID)
 {
-    if (id.x >= (uint)_OutSize || id.y >= (uint)_OutSize)
-        return;
-
-    // Simulation lives in top-left origin (y down).
-    // Unity GUI.DrawTexture maps v=1 (id.y = _OutSize - 1) to TOP of Rect, v=0 (id.y = 0) to BOTTOM.
-    float2 uv = float2((id.x + 0.5) * _InvOutSize, 1.0 - (id.y + 0.5) * _InvOutSize);
-
-    // 1. Crisp dark starfield background (empty space)
-    float cosmicDust = ValueNoise(uv * 5.0 + float2(1.4, 2.7)) * 0.65 + ValueNoise(uv * 11.2 + float2(-4.1, 3.3)) * 0.35;
-    float3 bg = float3(0.013, 0.017, 0.029) + float3(0.011, 0.014, 0.025) * cosmicDust;
-
-    float sLow = EvalStarLayer(uv, 68.0, 0.900, 1.2, 1.1);
-    float sMid = EvalStarLayer(uv, 128.0, 0.938, 2.0, 7.3);
-    float sHi  = EvalStarLayer(uv, 210.0, 0.966, 2.9, 19.7);
-    bg += float3(0.70, 0.80, 1.00) * (sLow * 0.65);
-    bg += float3(0.95, 0.93, 0.88) * (sMid * 0.88);
-    bg += float3(0.86, 0.95, 1.00) * (sHi * 1.05);
-
-    // 2. Sample simulation fields
-    float4 velData = _VelRead.SampleLevel(sampler_VelRead, uv, 0);
-    float speed = velData.w;
-
-    float4 flow = _FlowRead.SampleLevel(sampler_FlowRead, uv, 0);
-    float uA = frac(_TimeSec / _FlowPeriod);
-    float uB = frac(_TimeSec / _FlowPeriod + 0.5);
-    float sA = sin(uA * PI);
-    float sB = sin(uB * PI);
-    float wA = sA * sA;
-    float wB = sB * sB;
-    float normW = rsqrt(max(wA * wA + wB * wB, 0.25));
-
-    // Dual-phase advected silk layers (dense smooth swirls, zero static noise)
-    float4 silkA = EvalSilkLayer(uv + flow.xy);
-    float4 silkB = EvalSilkLayer(uv + flow.zw);
-    float folds = 0.5 + ((silkA.x - 0.5) * wA + (silkB.x - 0.5) * wB) * normW;
-    float wisps = 0.35 + ((silkA.y - 0.35) * wA + (silkB.y - 0.35) * wB) * normW;
-    float2 silkGrad = (silkA.zw * wA + silkB.zw * wB) * normW;
-
-    // Fine dusty contrast grain (advected with dual-phase flow)
-    float dustA = ValueNoise((uv + flow.xy) * 52.0 + float2(4.1, -2.3));
-    float dustB = ValueNoise((uv + flow.zw) * 52.0 + float2(4.1, -2.3));
-    float dust = 0.5 + ((dustA - 0.5) * wA + (dustB - 0.5) * wB) * normW;
-    float grain = lerp(ValueNoise((uv + flow.zw)*115),ValueNoise((uv + flow.xy)*115),wA);
-
-    // Gentle silky ruffle on dye lookup (prevents jagged confetti teeth)
-    float4 aux = _AuxRead.SampleLevel(sampler_AuxRead, uv, 0);
-    float halfTex = 0.5 * _InvSimSize;
-    float2 microRuffle = float2(silkGrad.y, -silkGrad.x) * 0.0015 + float2(folds - .5, dust - .5) * .021;
-    float2 sampleUV = clamp(uv + microRuffle, halfTex, 1.0 - halfTex);
-
-    float4 dye = _DyeRead.SampleLevel(sampler_DyeRead, sampleUV, 0);
-    float total = dye.x + dye.y + dye.z + dye.w;
-
-    if (total < 0.008)
+    int2 p = int2(id.xy);
+    if (any(p >= _Size)) return;
+    float2 pos = p+.5;
+    float3 tint;
+    float rim;
+    uint field;
+    float3 col = Territory(pos,field,tint,rim);
+    uint cell = _Cells[p.y * _Size + p.x];
+    uint owner = cell & 7u, kind = (cell >> 3) & 7u;
+    float3 dye = Pigment(Channel(owner));
+    float age = max(0,_Tick-(int)(cell >> 10)) / 60.0;
+    float ink = Thread(cell);
+    if (owner != 0 && (kind == 2u || kind == 0u))
     {
-        _ImageWrite[id.xy] = float4(saturate(bg), 1.0);
-        return;
+        // A subpixel fringe widens the luminous thread. Take the sample's
+        // own timestamp, and clip it where a different team has captured.
+        if (kind == 0u) age = 100;
+        float nearby = StormNeighbour(p+int2(1,0),owner,age);
+        nearby = max(nearby,StormNeighbour(p-int2(1,0),owner,age));
+        nearby = max(nearby,StormNeighbour(p+int2(0,1),owner,age));
+        nearby = max(nearby,StormNeighbour(p-int2(0,1),owner,age));
+        ink = max(ink,nearby*.87);
+        float t = saturate(age/_TrailSeconds.y);
+        float hot = exp(-age*2.1);
+        float opacity = (.67+.14*hot-.24*t)*(1-smoothstep(.6,1,t));
+        col = lerp(col, max(col,dye*(.82+.20*hot)+.072*hot+.08*rim),ink*opacity);
     }
-
-    float eps = 1.6 * _InvSimSize;
-    float4 dL = _DyeRead.SampleLevel(sampler_DyeRead, clamp(sampleUV + float2(-eps, 0.0), halfTex, 1.0 - halfTex), 0);
-    float4 dR = _DyeRead.SampleLevel(sampler_DyeRead, clamp(sampleUV + float2( eps, 0.0), halfTex, 1.0 - halfTex), 0);
-    float4 dT = _DyeRead.SampleLevel(sampler_DyeRead, clamp(sampleUV + float2(0.0, -eps), halfTex, 1.0 - halfTex), 0);
-    float4 dB = _DyeRead.SampleLevel(sampler_DyeRead, clamp(sampleUV + float2(0.0,  eps), halfTex, 1.0 - halfTex), 0);
-
-    float totL = dL.x + dL.y + dL.z + dL.w;
-    float totR = dR.x + dR.y + dR.z + dR.w;
-    float totT = dT.x + dT.y + dT.z + dT.w;
-    float totB = dB.x + dB.y + dB.z + dB.w;
-
-    float4 gradVec = float4(
-        length(float2(dR.x - dL.x, dB.x - dT.x)),
-        length(float2(dR.y - dL.y, dB.y - dT.y)),
-        length(float2(dR.z - dL.z, dB.z - dT.z)),
-        length(float2(dR.w - dL.w, dB.w - dT.w))
-    );
-    float frontEdge = saturate((gradVec.x + gradVec.y + gradVec.z + gradVec.w) * 1.45);
-
-    // 3. Dominant winner selection (eliminates rainbow mixing at borders)
-    int t1, t2;
-    float v1, v2;
-    GetTopTwoTeams(dye, t1, v1, t2, v2);
-
-    float tie = saturate(v2 / max(v1, 1e-4));
-    float seamMix = smoothstep(0.78, 1.0, tie) * 0.5;
-    float contestLine = smoothstep(0.28, 0.94, tie) * smoothstep(0.08, 0.36, v1);
-
-    float silkTex = lerp(folds, aux.x, 0.22);
-    float ridgeTex = saturate(wisps * 0.82 + aux.x * 0.26);
-
-    // 4. Sculpted volumetric 3D billow normal shading
-    float2 dyeGrad = float2(totR - totL, totB - totT) * 2.0;
-    float2 bump = -(dyeGrad * 0.78 + silkGrad * 0.44);
-    float3 N = SafeNormalize3(float3(bump.x, bump.y, 1.0));
-
-    float3 L1 = SafeNormalize3(float3(-0.46, -0.56, 0.69));
-    float3 H1 = SafeNormalize3(L1 + float3(0.0, 0.0, 1.0));
-
-    float diff1 = saturate(dot(N, L1));
-    float sh = saturate(dot(N, H1));
-    sh *= sh; sh *= sh; sh *= sh;
-    float sheen = sh * sh;
-
-    // Deep velvet contrast: dark saturated interiors, rich midtones, luminous silk ribs (no blowout)
-    float interiorDepth = smoothstep(0.50, 0.95, total) * (1.0 - contestLine * 0.85);
-    float dustContrast = (dust - 0.5) * 0.39 + (grain - 0.5) * 0.17;
-    float shade = silkTex * 0.56 + ridgeTex * 0.32 + (diff1 - 0.5) * 0.62 + dustContrast;
-    shade = shade - interiorDepth * 0.048 + aux.w * 0.06 + sheen * 0.12 + 0.04 + frontEdge * .14;
-    // Slight contrast S-stretch for vivid dusty troughs and bright silky folds
-    shade = saturate((shade - 0.42) * 0.98 + 0.42);
-
-    // Restrained foam strictly along colliding borders, storm arcs, and sharp ridge peaks
-    float foamPeak = saturate(
-        aux.z * 0.55 +
-        contestLine * (0.34 + 0.46 * ridgeTex) +
-        frontEdge * contestLine * 0.26 +
-        smoothstep(0.52, 0.89, ridgeTex) * 0.45 +
-        sheen * 0.10
-    );
-    foamPeak *= (0.48 + 0.52 * smoothstep(0.24, 0.88, silkTex + dust * 0.28));
-    foamPeak = min(pow(max(foamPeak, 1e-5), 1.48), 0.86);
-
-    float3 col1 = TeamRamp(t1, shade, foamPeak);
-    float3 col = col1;
-    float3 crestTint = TeamCrestTint(t1);
-    if (seamMix > 0.001)
+    else if (kind == 4u && age < _TrailSeconds.z)
     {
-        float3 col2 = TeamRamp(t2, shade, foamPeak);
-        col = lerp(col1, col2, seamMix);
-        crestTint = lerp(crestTint, TeamCrestTint(t2), seamMix);
+        float fade = 1-smoothstep(.07,_TrailSeconds.z,age);
+        col = lerp(col, dye*(.48+.29*ink) + .055*ink,fade*(.69+.27*ink));
     }
+    else if (kind == 3u)
+    {
+        col = lerp(col,dye,.32*ink*(1-smoothstep(0,_TrailSeconds.x,age)));
+    }
+    else if (kind == 1u)
+        col += dye * (ink*.27*(1-smoothstep(0,.34,age)));
 
-    // Subtle colored crest glow only right along contested borders (not interior!)
-    float wallGlow = saturate(contestLine * (0.30 + 0.45 * frontEdge) * (0.50 + 0.50 * silkTex));
-    col = lerp(col, crestTint * 0.94, wallGlow * 0.34);
-
-    // 5. Tiny crisp ~1px pinpoint glints (advected, zero square artifacts!)
-    float flecksA = EvalPinpointFlecks(uv + flow.xy, 185.0, 0.938, 6.2, 3.1) * 0.82 +
-                    EvalPinpointFlecks(uv + flow.xy, 290.0, 0.955, 4.2, 11.7) * 0.68;
-    float flecksB = EvalPinpointFlecks(uv + flow.zw, 185.0, 0.938, 6.2, 3.1) * 0.82 +
-                    EvalPinpointFlecks(uv + flow.zw, 290.0, 0.955, 4.2, 11.7) * 0.68;
-    float flecks = flecksA * wA + flecksB * wB;
-
-    float glintMask = 0.22 + 0.65 * ridgeTex + 0.55 * aux.y + 0.55 * contestLine + 0.25 * saturate(speed * 1.1);
-    float3 sparkCol = lerp(crestTint, float3(1.0, 0.96, 0.88), 0.45);
-    col += sparkCol * (flecks * glintMask * 1.38 * smoothstep(0.10, 0.42, total));
-
-    // 6. Clean billowing silk coverage over crisp dark starfield
-    float alphaEdge = total + (silkTex - 0.50) * 0.11 * smoothstep(0.015, 0.22, total);
-    float coverage = smoothstep(0.025, 0.24, alphaEdge);
-
-    float outerRim = smoothstep(0.015, 0.10, total) * (1.0 - smoothstep(0.18, 0.40, total));
-    float3 rimTint = TeamRamp(t1, 0.58, 0.08) * (outerRim * 0.22);
-
-    float3 outColor = lerp(bg, col, coverage) + rimTint;
-
-    // Soft highlight shoulder roll-off preserving rich saturation
-    outColor = outColor / (1.0 + max(outColor - 0.88, 0.0) * 0.85);
-
-    _ImageWrite[id.xy] = float4(saturate(outColor), 1.0);
+    float2 grid = abs(frac(pos/100+.5)-.5);
+    float ruled = 1-smoothstep(0,.013,min(grid.x,grid.y));
+    col += ruled*(.038+.022*tint) + Stars(pos,tint,rim) + Glints(pos,tint);
+    col = GuardDetail(pos,owner,field,col);
+    _Output[int2(p.x,_Size-1-p.y)] = float4(saturate(col),1);
 }

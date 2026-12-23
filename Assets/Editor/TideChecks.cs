@@ -6,6 +6,14 @@ using Tide;
 
 public static class TideChecks
 {
+    [MenuItem("StarTide/Match Check")]
+    public static void Match()
+    {
+        Pins();
+        ProjectileCheck.Run();
+        BalanceCheck.Run();
+    }
+
     [MenuItem("StarTide/Tournament")]
     public static void Tournament()
     {
@@ -35,41 +43,38 @@ public static class TideChecks
                 if(b.alive)alive++;
                 if(double.IsNaN(b.shield+b.hp+b.ammo+b.share))throw new Exception("bad base state in seed "+seed);
             }
-            File.AppendAllText("Captures/tournament.csv",FormattableString.Invariant($"{seed},{finish:F2},{battle.winner},{alive},{count},{ghosts},{max},{string.Join("/",kinds)}\n"));
+            File.AppendAllText("Captures/tournament.csv",FormattableString.Invariant($"{seed},{finish / TideGame.BasePace:F2},{battle.winner},{alive},{count},{ghosts},{max},{string.Join("/",kinds)}\n"));
         }
         EditorApplication.update+=Run;
     }
 
-    [MenuItem("StarTide/Fluid Check")]
+    [MenuItem("StarTide/Territory Check")]
     public static void Fluid()
     {
         Directory.CreateDirectory("Captures");
-        var sw = System.Diagnostics.Stopwatch.StartNew();
-        using(var ink=new StarFluid(1024)) {
-            for(int f=0;f<=750;f++) {
-                float t=f/30f;
-                for(int i=0;i<4;i++){
-                    var s=new Vector2(i%2==0?1:-1,i<2?1:-1);
-                    var p=Vector2.one*.5f-s*.37f;
-                    float a=t*1.35f+i;
-                    var d=new Vector2(Mathf.Cos(a),Mathf.Sin(a));
-                    ink.Add(i,p+d*.04f,d*.29f,.078f,.5f);
-                    if(t<5) ink.Add(i,p+s*t*.074f,s*.22f,.022f,.95f);
-                }
-                ink.Step(1f/30,t);
-                if(f==150||f==750){
-                    var previous=RenderTexture.active;
-                    RenderTexture.active=ink.Image;
-                    var shot=new Texture2D(1024,1024,TextureFormat.RGB24,false);
-                    shot.ReadPixels(new Rect(0,0,1024,1024),0,0);
-                    shot.Apply();
-                    RenderTexture.active=previous;
-                    File.WriteAllBytes("Captures/Ink"+f+".png",shot.EncodeToPNG());
-                    UnityEngine.Object.DestroyImmediate(shot);
-                }
+        var battle = new Battle(6);
+        using var field = new StarFluid();
+        for (int i = 0; i < 750; i++)
+        {
+            if (i == 60) battle.Redeem(0, Skill.Storm, 16777216, Vector2.zero, false);
+            battle.Step(1f/60);
+            if (i != 150 && i != 749) continue;
+            var previous = RenderTexture.active;
+            var surface = (RenderTexture)field.Render(battle);
+            var frame = new Texture2D(surface.width, surface.height, TextureFormat.RGB24, false);
+            try
+            {
+                RenderTexture.active = surface;
+                frame.ReadPixels(new Rect(0,0,surface.width,surface.height),0,0);
+                File.WriteAllBytes("Captures/Territory"+i+".png",frame.EncodeToPNG());
+            }
+            finally
+            {
+                RenderTexture.active = previous;
+                UnityEngine.Object.DestroyImmediate(frame);
             }
         }
-        Debug.Log("TideChecks: GPU 750 frames & readbacks "+sw.ElapsedMilliseconds+"ms");
+        Debug.Log("TideChecks: territory readbacks completed");
     }
 
     [MenuItem("StarTide/Physics Check")]

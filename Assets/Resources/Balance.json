@@ -1,9 +1,7 @@
 {
   "shield": 25000000,
   "ammo": 500000,
-  "armistice": 1050,
   "overtime": 1190,
   "limit": 1480,
-  "firepower": 1,
   "bonusPeriod": 205
 }

@@ -272,8 +272,8 @@ namespace Tide
                     Word(new Rect(222,357,408,21),"点击阵营出战     /     ← →  选择      Enter  确认",9.6f,Gold);
                     break;
                 case Page.Guide:
-                    GuideLine(149,"01   弹珠","弹珠落入倍率槽后会回到发射器。穿过中央气流后，\n弹珠会触发下方传送带上的技能。");
-                    GuideLine(207,"02   炮台","机枪和护盾补充弹药与防御。大球、狙击和风暴\n会直接攻击对手。最后存活的一方获胜。");
+                    GuideLine(149,"01   弹珠","倍率越高，槽口越窄。弹珠数值不封顶。\n后期同值球更小，气流更强。落到传送带上触发技能。");
+                    GuideLine(207,"02   争夺","以核心为圆心，两倍盾半径内自动近防。\n炮口以十五倍转速追踪最近威胁，射击夺回领土。");
                     GuideLine(265,"03   操作","战场内移动鼠标瞄准，左键锁定敌方，右键解锁。\n移出战场可自动射击。按 1 至 4 调速，Esc 暂停。");
                     RailButton(Row(0),"返回",true);
                     break;
@@ -334,10 +334,11 @@ namespace Tide
                 Vector2 center = home.p * 480f + new Vector2(372,0);
                 Arrow(center.x-23,center.y,1,col);
                 Arrow(center.x+23,center.y,-1,col);
-                if (_battle.aimPoint.HasValue)
+                Vector2? target = home.defenseAim ?? _battle.aimPoint;
+                if (target.HasValue)
                 {
-                    var point = _battle.aimPoint.Value * 480f + new Vector2(372,0);
-                    bool locked=_focusTarget >= 0;
+                    var point = target.Value * 480f + new Vector2(372,0);
+                    bool locked=_focusTarget >= 0 && !home.defenseAim.HasValue;
                     float radius=locked?25+1.8f*Mathf.Sin(Time.unscaledTime*4):8;
                     for (int i=0;i<4;i++)
                     {
@@ -349,7 +350,7 @@ namespace Tide
                     }
                 }
             }
-            if (PageAge < 5 || !home.alive || _focusTarget >= 0)
+            if (!home.alive || (!home.defenseAim.HasValue && (PageAge < 5 || _focusTarget >= 0)))
             {
                 string caption = !home.alive ? Sides[_player]+"已淘汰   ·   继续观战" :
                     _focusTarget>=0 ? "已锁定"+Sides[_focusTarget]+"   ·   右键解除" :

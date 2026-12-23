@@ -632,7 +632,7 @@ namespace Tide
 
         private static string FormatClock(float sec)
         {
-            int total = Mathf.Max(0, Mathf.FloorToInt(sec));
+            int total = Mathf.Max(0, Mathf.FloorToInt(sec / TideGame.BasePace));
             int m = total / 60;
             int s = total % 60;
             return m.ToString("00") + ":" + s.ToString("00");

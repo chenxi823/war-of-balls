@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using UnityEngine;
 
 namespace Tide
@@ -17,12 +18,11 @@ namespace Tide
         private const float TopWall = 25f;
         private const float BeltClipLeft = 21f;
         private const float BeltClipRight = 351f;
-        private const float BeltCenterY = 441f;
         private const float BeltPeriod = 330f;
         private const float BeltSpacing = 55f;
         private const float BeltOrigin = 20.5f;
         private const float BeltButtonW = 51f;
-        private const float BeltButtonH = 27f;
+        private const float BeltButtonH = 38f;
 
         private const float PinFlashDuration = 0.2f;
         private const float ArcDuration = 0.32f;
@@ -63,22 +63,6 @@ namespace Tide
             new Color(0.03f, 0.09f, 0.24f, 1f),
             new Color(0.23f, 0.13f, 0.02f, 1f)
         };
-
-        private static readonly Vector2[] PlaqueCenters =
-        {
-            new Vector2(43f, 257f),
-            new Vector2(87.5f, 265f),
-            new Vector2(133f, 273f),
-            new Vector2(239f, 273f),
-            new Vector2(284.5f, 265f),
-            new Vector2(329f, 257f)
-        };
-
-        private static readonly int[] PlaqueDigits = { 8, 4, 2, 2, 4, 8 };
-
-        private static readonly float[] DividerX = { 65f, 110f, 156f, 216f, 262f, 307f };
-        private static readonly float[] DividerTopY = { 225f, 234f, 243f, 243f, 234f, 225f };
-        private static readonly float[] DividerBotY = { 285f, 291f, 293f, 293f, 291f, 285f };
 
         private struct Spark
         {
@@ -133,28 +117,31 @@ namespace Tide
         private int _ringCursor;
         private int _arcCursor;
 
-        private readonly Dictionary<long, string> _labelCache;
-        private GUIStyle _labelStyle;
+        private readonly Dictionary<double, string> _labelCache = new(128);
+        private GUIStyle _labelStyle, _skillStyle;
+        private static readonly string[] Units = { "", "K", "M", "B", "T" };
+        private readonly Font _font;
+        private static readonly string[] SkillNames = { "风暴", "机枪", "护盾", "大球", "狙击" };
+        private readonly GUIContent _measure = new GUIContent();
         private float _lastTime;
+        private float _windTime;
         private bool _hasTime;
         private const uint InitialFxSeed = 0x5A17C93Du;
         private uint _rng = InitialFxSeed;
         private bool _disposed;
 
-        public PinView()
+        public PinView(Font font = null)
         {
+            _font = font;
             _sparks = new Spark[192];
             _rings = new Ring[32];
             _arcs = new Arc[24];
-            _labelCache = new Dictionary<long, string>(128);
-            PreseedLabels();
-
             _pipePaths = BuildPipePaths();
 
             _glowTex = BuildGlowTex(64);
             _ringTex = BuildRingTex(64);
             _starTex = BuildStarTex(64);
-            _trailTex = BuildTrailTex(64, 16);
+            _trailTex = BuildTrailTex(128, 48);
             _wispTex = BuildWispTex(64, 128);
             _sparkTex = BuildSparkTex(48, 12);
             _edgeFadeTex = BuildEdgeFadeTex(24, 4);
@@ -164,16 +151,16 @@ namespace Tide
             _marbleTex = new Texture2D[4];
             for (int t = 0; t < 4; t++)
             {
-                _marbleTex[t] = BuildMarbleTex(96, t);
+                _marbleTex[t] = BuildMarbleTex(96, t, true);
             }
 
             _skillTex = new Texture2D[5];
             for (int s = 0; s < 5; s++)
             {
-                _skillTex[s] = BuildSkillTex(156, 84, (Skill)s);
+                _skillTex[s] = BuildSkillTex(153, 114, (Skill)s);
             }
 
-            _boardTex = BuildBoardTex();
+            _boardTex = BuildBoardTex(_pipePaths);
         }
 
         internal void Reset()
@@ -194,11 +181,17 @@ namespace Tide
             if (_hasTime)
             {
                 float d = time - _lastTime;
-                if (d > 0f) dt = d > 0.05f ? 0.05f : d;
+                if (d > 0f)
+                {
+                    dt = Mathf.Min(.05f, d);
+                    // Integrate the change in speed so rising wind never jumps in phase.
+                    _windTime += d * Mathf.Lerp(1f, 1.55f, table.WindProgress);
+                }
             }
             else
             {
                 _hasTime = true;
+                _windTime = time;
             }
             _lastTime = time;
             StepFx(dt);
@@ -210,26 +203,13 @@ namespace Tide
 
             try
             {
-                // 1. Static 3x machined pinball chassis, brushed navy slate, scoops, plaques, return pipes.
                 GUI.color = Color.white;
                 GUI.DrawTexture(BoardRect, _boardTex);
-
-                // 2. Subtle animated jade beacon glints near top launcher chevrons and side rail channels.
-                DrawJadeAccents(time);
-
-                // 3. Animated central blue wind wisps (air cushion between the two x2 banks).
-                DrawWindWisps(time);
-
-                // 4. Bottom scrolling silver embossed skill belt clipped cleanly to x: 21..351.
+                DrawWindWisps(_windTime, table.WindProgress);
                 DrawBelt(table.offset);
-
-                // 5. Moving glowing pipe light dots travelling along return pipes & rail channels.
                 DrawPipeLights(table.pipes);
-
-                // 6. Exact 17 steel socket pegs + flash glints.
                 DrawPegs(table.pins, table.flash);
 
-                // 7. Rotating polished dark metal launcher pivoting at (186, 22).
                 GUI.color = Color.white;
                 GUI.matrix = TideGui.Rotated(savedMatrix, -table.angle, LauncherPivot);
                 GUI.DrawTexture(LauncherRect, _launcherTex);
@@ -242,7 +222,7 @@ namespace Tide
                 DrawRings();
                 DrawSparks();
 
-                // 10. Crisp 3x scaled compact k/M numbers above marbles.
+                // 10. Compact values centered on the marbles.
                 DrawBallLabels(table.balls, savedMatrix);
 
                 // 11. Curved glowing energy arcs to arena turrets (only element drawn past x=372).
@@ -264,8 +244,8 @@ namespace Tide
 
             if (kind == 0) // Peg hit
             {
-                SpawnRing(p, 3f, 15f, 0.20f, new Color(bright.r, bright.g, bright.b, 0.72f));
-                for (int i = 0; i < 5; i++)
+                SpawnRing(p, 3f, 15f, 0.20f, new Color(bright.r, bright.g, bright.b, 0.42f));
+                for (int i = 0; i < 3; i++)
                 {
                     float a = RandRange(0f, Mathf.PI * 2f);
                     float sp = RandRange(45f, 125f);
@@ -286,9 +266,9 @@ namespace Tide
             else if (kind == 2) // Multiplier scoop capture
             {
                 Color gold = new Color(1.0f, 0.88f, 0.52f, 1f);
-                SpawnRing(p, 4f, 26f, 0.30f, new Color(gold.r, gold.g, gold.b, 0.90f));
+                SpawnRing(p, 4f, 20f, 0.28f, new Color(gold.r, gold.g, gold.b, 0.54f));
                 SpawnRing(p, 3f, 18f, 0.22f, new Color(bright.r, bright.g, bright.b, 0.85f));
-                for (int i = 0; i < 12; i++)
+                for (int i = 0; i < 6; i++)
                 {
                     float a = RandRange(-Mathf.PI * 0.92f, -Mathf.PI * 0.08f);
                     float sp = RandRange(65f, 170f);
@@ -326,7 +306,7 @@ namespace Tide
             SpawnRing(origin, 4f, 28f + 16f * mag, 0.30f, new Color(bright.r, bright.g, bright.b, 0.95f));
             SpawnRing(origin, 2f, 18f + 10f * mag, 0.22f, new Color(1f, 1f, 1f, ghost ? 0.95f : 0.75f));
 
-            int sparkCount = ghost ? 20 : 12 + (int)(mag * 8f);
+            int sparkCount = ghost ? 9 : 6 + (int)(mag * 4f);
             for (int i = 0; i < sparkCount; i++)
             {
                 float a = RandRange(-Mathf.PI * 0.96f, -Mathf.PI * 0.04f);
@@ -356,7 +336,7 @@ namespace Tide
             arc.p2 = target;
             arc.age = 0f;
             arc.life = ArcDuration;
-            arc.width = (ghost ? 5.2f : 3.2f) + mag * 3.0f;
+            arc.width = (ghost ? 1.7f : 1.1f) + mag * .6f;
             arc.seed = RandRange(0f, 100f);
             arc.ghost = ghost;
         }
@@ -408,6 +388,7 @@ namespace Tide
                 richText = false
             };
             _labelStyle.normal.textColor = Color.white;
+            _skillStyle = new GUIStyle(_labelStyle) { font = _font, fontSize = 9 };
         }
 
         private void StepFx(float dt)
@@ -445,29 +426,15 @@ namespace Tide
             }
         }
 
-        private void DrawJadeAccents(float time)
+        private void DrawWindWisps(float time, float strength)
         {
-            float pulse = 0.62f + 0.30f * Mathf.Sin(time * 2.4f);
-            GUI.color = new Color(0.40f, 0.96f, 0.78f, 0.20f * pulse);
-            GUI.DrawTexture(new Rect(142f, 10f, 18f, 14f), _glowTex);
-            GUI.DrawTexture(new Rect(212f, 10f, 18f, 14f), _glowTex);
-
-            float sidePulse = 0.55f + 0.35f * Mathf.Sin(time * 1.9f + 1.1f);
-            GUI.color = new Color(0.38f, 0.95f, 0.76f, 0.16f * sidePulse);
-            GUI.DrawTexture(new Rect(6f, 58f, 12f, 18f), _glowTex);
-            GUI.DrawTexture(new Rect(354f, 58f, 12f, 18f), _glowTex);
-            GUI.DrawTexture(new Rect(6f, 342f, 12f, 18f), _glowTex);
-            GUI.DrawTexture(new Rect(354f, 342f, 12f, 18f), _glowTex);
-        }
-
-        private void DrawWindWisps(float time)
-        {
-            // Soft cool-blue air cushion ambient base between the x2 banks (x: 158..214, y: 202..272)
-            float breathe = 0.85f + 0.15f * Mathf.Sin(time * 2.1f);
-            GUI.color = new Color(0.34f, 0.70f, 0.92f, 0.16f * breathe);
-            GUI.DrawTexture(new Rect(146f, 204f, 80f, 82f), _glowTex);
-            GUI.color = new Color(0.46f, 0.82f, 1.00f, 0.14f * breathe);
-            GUI.DrawTexture(new Rect(160f, 232f, 52f, 44f), _glowTex);
+            float center = PinTable.CenterX, half = PinTable.CushionHalfWidth;
+            float top = PinTable.CushionTop, height = PinTable.CushionBottom - top;
+            float glow = (.88f + .12f * Mathf.Sin(time * 2.1f)) * Mathf.Lerp(.85f, 1.16f, strength);
+            GUI.color = new Color(.34f, .70f, .92f, .16f * glow);
+            GUI.DrawTexture(new Rect(center - 1.35f*half, top, 2.7f*half, 1.16f*height), _glowTex);
+            GUI.color = new Color(.46f, .82f, 1f, .14f * glow);
+            GUI.DrawTexture(new Rect(center - half, top + .42f*height, 2f*half, .62f*height), _glowTex);
 
             // 9 curving upward-drifting translucent wind wisps fanning slightly outward.
             Matrix4x4 baseM = GUI.matrix;
@@ -479,15 +446,15 @@ namespace Tide
                 fade *= fade;
 
                 float fan = (i - 4) * 0.25f; // -1 .. +1
-                float spread = 4f + cycle * 20f;
-                float sway = Mathf.Sin(time * 2.3f + seed + cycle * 3.0f) * 3.2f;
-                float cx = 186f + fan * spread + sway;
-                float cy = 266f - cycle * 50f;
-                float w = 9f + cycle * 11f;
-                float h = 22f + cycle * 24f;
+                float spread = half * (.14f + cycle * .68f);
+                float sway = Mathf.Sin(time * 2.3f + seed + cycle * 3f) * half * .105f;
+                float cx = center + fan * spread + sway;
+                float cy = top + height * (.92f - cycle * .77f);
+                float w = half * (.31f + cycle * .36f);
+                float h = height * (.30f + cycle * .31f) * Mathf.Lerp(.92f, 1.12f, strength);
                 float ang = fan * (16f + cycle * 18f) + Mathf.Cos(time * 1.8f + seed) * 5f;
 
-                float alpha = (0.16f + (i % 2) * 0.08f) * fade;
+                float alpha = (.16f + (i % 2) * .08f) * fade * glow;
                 GUI.color = new Color(0.58f, 0.86f, 1.00f, alpha);
                 GUI.matrix = TideGui.Rotated(baseM, ang, new Vector2(cx, cy));
                 GUI.DrawTexture(new Rect(cx - w * 0.5f, cy - h * 0.5f, w, h), _wispTex);
@@ -497,50 +464,33 @@ namespace Tide
 
         private void DrawBelt(float offset)
         {
-            Skill[] belt = PinTable.belt;
-            int count = belt.Length;
-            float halfW = BeltButtonW * 0.5f;
-            float y = BeltCenterY - BeltButtonH * 0.5f;
-
-            GUI.color = Color.white;
-            for (int i = 0; i < count; i++)
+            GUI.BeginGroup(new Rect(BeltClipLeft,420,BeltPeriod,42));
+            try
             {
-                float u = (48f - BeltOrigin) + i * BeltSpacing + offset;
-                u %= BeltPeriod;
-                if (u < 0f) u += BeltPeriod;
-                float baseCx = BeltOrigin + u;
-
-                Texture2D tex = _skillTex[(int)belt[i]];
-                DrawClippedBeltButton(baseCx - BeltPeriod, y, BeltButtonW, BeltButtonH, halfW, tex);
-                DrawClippedBeltButton(baseCx, y, BeltButtonW, BeltButtonH, halfW, tex);
-                DrawClippedBeltButton(baseCx + BeltPeriod, y, BeltButtonW, BeltButtonH, halfW, tex);
+                for (int i = 0; i < PinTable.belt.Length; i++)
+                {
+                    float x = Mathf.Repeat(48f - BeltOrigin + i*BeltSpacing + offset,BeltPeriod) + BeltOrigin - BeltClipLeft;
+                    int skill = (int)PinTable.belt[i];
+                    DrawTile(x,skill);
+                    if (x < BeltButtonW/2) DrawTile(x+BeltPeriod,skill);
+                    if (x > BeltPeriod-BeltButtonW/2) DrawTile(x-BeltPeriod,skill);
+                }
             }
-
-            // Subtle dark edge vignette inside trough slots so scrolling buttons tuck naturally under chrome rails.
-            Matrix4x4 baseM = GUI.matrix;
+            finally { GUI.EndGroup(); }
+            Matrix4x4 m = GUI.matrix;
             GUI.color = Color.white;
-            GUI.DrawTexture(new Rect(BeltClipLeft, 425.5f, 11f, 31f), _edgeFadeTex);
-            GUI.matrix = TideGui.Rotated(baseM, 180f, new Vector2(BeltClipRight - 5.5f, 441f));
-            GUI.DrawTexture(new Rect(BeltClipRight - 11f, 425.5f, 11f, 31f), _edgeFadeTex);
-            GUI.matrix = baseM;
+            GUI.DrawTexture(new Rect(BeltClipLeft,420,10,42),_edgeFadeTex);
+            GUI.matrix = TideGui.Rotated(m,180,new Vector2(BeltClipRight-5,441));
+            GUI.DrawTexture(new Rect(BeltClipRight-10,420,10,42),_edgeFadeTex);
+            GUI.matrix = m;
         }
 
-        private static void DrawClippedBeltButton(float cx, float y, float w, float h, float halfW, Texture2D tex)
+        private void DrawTile(float x, int skill)
         {
-            float left = cx - halfW;
-            float right = cx + halfW;
-            if (right <= BeltClipLeft || left >= BeltClipRight) return;
-
-            float cl = left < BeltClipLeft ? BeltClipLeft : left;
-            float cr = right > BeltClipRight ? BeltClipRight : right;
-            float u0 = (cl - left) / w;
-            float u1 = (cr - left) / w;
-
-            GUI.DrawTextureWithTexCoords(
-                new Rect(cl, y, cr - cl, h),
-                tex,
-                new Rect(u0, 0f, u1 - u0, 1f),
-                true);
+            GUI.color = Color.white;
+            GUI.DrawTexture(new Rect(x-BeltButtonW*.5f,2,BeltButtonW,38),_skillTex[skill]);
+            GUI.color = new Color(.80f,.90f,.97f);
+            GUI.Label(new Rect(x-24,4,48,13),SkillNames[skill],_skillStyle);
         }
 
         private void DrawPipeLights(List<PipeLight> pipes)
@@ -557,7 +507,7 @@ namespace Tide
                 Color bright = TeamBright[t];
                 float prog = Mathf.Clamp01(pl.progress);
 
-                // Trailing luminous comet beads inside the glass pipe / chrome rail channel.
+                // Fading beads trace each return channel.
                 for (int k = 3; k >= 0; k--)
                 {
                     float tp = prog - k * 0.030f;
@@ -606,11 +556,11 @@ namespace Tide
                 Vector2 p = pins[i];
 
                 // Soft ice-white radial flash + crisp diamond star glint on hit.
-                float g = 10f + 12f * u;
-                GUI.color = new Color(0.76f, 0.94f, 1.00f, 0.65f * u);
+                float g = 7f + 6f * u;
+                GUI.color = new Color(0.76f, 0.94f, 1.00f, 0.32f * u);
                 GUI.DrawTexture(new Rect(p.x - g, p.y - g, g * 2f, g * 2f), _glowTex);
 
-                float s = 8f + 10f * u;
+                float s = 5f + 6f * u;
                 GUI.color = new Color(1.00f, 1.00f, 1.00f, 0.95f * u);
                 GUI.DrawTexture(new Rect(p.x - s, p.y - s, s * 2f, s * 2f), _starTex);
             }
@@ -632,25 +582,30 @@ namespace Tide
                 float lenSq = dx * dx + dy * dy;
                 if (lenSq < 0.36f) continue;
 
+                // The table already smooths the history point in simulation time.
+                // Length follows speed, including slow rolls and reversals on a peg.
                 float len = Mathf.Sqrt(lenSq);
-                float drawnLen = Mathf.Min(36f, len * 2.1f + m.radius * 0.4f);
+                float drawnLen = Mathf.Min(64f, len * 2.65f + m.radius * .72f);
+                if (dx > .001f) drawnLen = Mathf.Min(drawnLen, len * (m.p.x - LeftWall) / dx);
+                if (dx < -.001f) drawnLen = Mathf.Min(drawnLen, len * (m.p.x - RightWall) / dx);
+                if (dy > .001f) drawnLen = Mathf.Min(drawnLen, len * (m.p.y - TopWall) / dy);
+                if (dy < -.001f) drawnLen = Mathf.Min(drawnLen, len * (m.p.y - 423f) / dy);
+                if (drawnLen <= m.radius) continue;
                 float ang = Mathf.Atan2(dy, dx) * Mathf.Rad2Deg;
                 int t = ClampTeam(m.team);
                 Color main = TeamMain[t];
                 Color bright = TeamBright[t];
-                float alpha = m.ghost ? 0.42f : 0.72f;
+                float alpha = (m.ghost ? .48f : .89f) * Mathf.SmoothStep(0f, 1f, len / 8f);
 
                 GUI.matrix = TideGui.Rotated(baseM, ang, m.p);
 
-                // Wider soft colored glow taper.
-                float wOuter = Mathf.Max(5.5f, m.radius * 1.45f);
-                GUI.color = new Color(main.r, main.g, main.b, alpha * 0.62f);
-                GUI.DrawTexture(new Rect(m.p.x - drawnLen, m.p.y - wOuter * 0.5f, drawnLen + 1.5f, wOuter), _trailTex);
-
-                // Sharper bright inner core taper.
-                float wInner = Mathf.Max(2.2f, m.radius * 0.56f);
-                GUI.color = new Color(bright.r, bright.g, bright.b, alpha * 0.90f);
-                GUI.DrawTexture(new Rect(m.p.x - drawnLen * 0.80f, m.p.y - wInner * 0.5f, drawnLen * 0.80f + 1f, wInner), _trailTex);
+                // A broad team-coloured plume with a shorter luminous core.
+                float wOuter = m.radius * 2.48f;
+                GUI.color = new Color(main.r, main.g, main.b, alpha);
+                GUI.DrawTexture(new Rect(m.p.x - drawnLen, m.p.y - wOuter * .5f, drawnLen, wOuter), _trailTex);
+                float wInner = m.radius * 1.24f;
+                GUI.color = new Color(bright.r, bright.g, bright.b, alpha * .47f);
+                GUI.DrawTexture(new Rect(m.p.x - drawnLen * .82f, m.p.y - wInner * .5f, drawnLen * .82f, wInner), _trailTex);
             }
             GUI.matrix = baseM;
 
@@ -660,7 +615,7 @@ namespace Tide
                 Marble m = balls[i];
                 if (m == null) continue;
                 int t = ClampTeam(m.team);
-                float r = Mathf.Max(4f, m.radius);
+                float r = m.radius;
 
                 // Sprite includes shadow & subtle caustic halo padding (radius occupies 34/48 of half-size).
                 float drawHalf = r * (48f / 34f);
@@ -734,28 +689,12 @@ namespace Tide
             {
                 Marble m = balls[i];
                 if (m == null) continue;
-                string txt = FormatCompact(m.value);
-
-                float lx = Mathf.Clamp(m.p.x, LeftWall + 12f, RightWall - 12f);
-                float ly = m.p.y - m.radius - 6.8f;
-                if (ly < 10f) ly = m.p.y + m.radius + 7.2f;
-
-                float scaleFactor = m.value >= 1000000.0 ? 1.07f : 1.0f;
-                float inv = scaleFactor / 3f;
-
-                GUI.matrix = baseM * Matrix4x4.TRS(new Vector3(lx, ly, 0f), Quaternion.identity, new Vector3(inv, inv, 1f));
-                Rect rMain = new Rect(-110f, -20f, 220f, 40f);
-                Rect rShadow = new Rect(-108.4f, -17.2f, 220f, 40f);
-                Rect rOutline = new Rect(-111.2f, -19.2f, 220f, 40f);
-
-                float alpha = m.ghost ? 0.85f : 1.0f;
-                GUI.color = new Color(0f, 0f, 0f, 0.78f * alpha);
-                GUI.Label(rShadow, txt, _labelStyle);
-                GUI.color = new Color(0f, 0f, 0f, 0.42f * alpha);
-                GUI.Label(rOutline, txt, _labelStyle);
-
+                _measure.text = FormatCompact(m.value);
+                Vector2 size = _labelStyle.CalcSize(_measure);
+                float scale = Mathf.Min(.58f, 1.74f * m.radius / Mathf.Max(1f, size.x));
+                GUI.matrix = baseM * Matrix4x4.TRS(m.p, Quaternion.identity, new Vector3(scale, scale, 1f));
                 GUI.color = m.ghost ? new Color(0.92f, 0.97f, 1f, 0.95f) : Color.white;
-                GUI.Label(rMain, txt, _labelStyle);
+                GUI.Label(new Rect(-.5f * size, size), _measure, _labelStyle);
             }
             GUI.matrix = baseM;
         }
@@ -784,7 +723,7 @@ namespace Tide
 
                     // Subtle electric lateral jitter for energy wire liveliness.
                     float envSin = Mathf.Sin(t * Mathf.PI);
-                    float wob = Mathf.Sin(t * 21f + time * 38f + arc.seed) * 3.4f * envSin * (1f - u * 0.5f);
+                    float wob = Mathf.Sin(t * 21f + time * 38f + arc.seed) * .8f * envSin * (1f - u * 0.5f);
                     Vector2 segD = curr - prev;
                     float segLen = segD.magnitude;
                     if (segLen < 0.5f) { prev = curr; continue; }
@@ -800,7 +739,7 @@ namespace Tide
 
                     // Outer luminous team-colored wire glow.
                     float ow = arc.width * (2.6f - 0.8f * t);
-                    GUI.color = new Color(main.r, main.g, main.b, 0.58f * segFade);
+                    GUI.color = new Color(main.r, main.g, main.b, 0.31f * segFade);
                     GUI.DrawTexture(new Rect(prev.x - 1.5f, prev.y - ow * 0.5f, len + 3.0f, ow), _sparkTex);
 
                     // Crisp bright inner core filament.
@@ -809,7 +748,7 @@ namespace Tide
                         Mathf.Lerp(bright.r, 1f, 0.58f),
                         Mathf.Lerp(bright.g, 1f, 0.58f),
                         Mathf.Lerp(bright.b, 1f, 0.58f),
-                        0.96f * segFade);
+                        0.63f * segFade);
                     GUI.DrawTexture(new Rect(prev.x - 1f, prev.y - iw * 0.5f, len + 2f, iw), _sparkTex);
 
                     prev = drawCurr;
@@ -838,772 +777,88 @@ namespace Tide
         }
 
         // =====================================================================
-        // Static 3x Board Procedural Baking (< 0.2s single pass + tight stamps)
+        // Static board and sprites
         // =====================================================================
 
-        private static Texture2D BuildBoardTex()
+        static Texture2D BakeTexture(int w, int h, Color32[] pixels)
         {
-            const int W = BoardTexW;
-            const int H = BoardTexH;
-            var px = new Color32[W * H];
-
-            // Precompute 1D vertical background luminance curve for interior navy graphite.
-            var bgBaseR = new float[H];
-            var bgBaseG = new float[H];
-            var bgBaseB = new float[H];
-            for (int py = 0; py < H; py++)
-            {
-                float y = py / (float)Scale;
-                float t = Mathf.Clamp01((y - 25f) / 398f);
-                // Slightly lifted cool slate in upper-middle, rich darker navy near bottom.
-                float midLift = Mathf.Exp(-((t - 0.48f) * (t - 0.48f)) / 0.14f);
-                bgBaseR[py] = 24f + midLift * 14f - t * 3f;
-                bgBaseG[py] = 33f + midLift * 19f - t * 4f;
-                bgBaseB[py] = 45f + midLift * 24f - t * 5f;
-            }
-
-            // Pass 1: Fast full-board outer chrome double-rail frame, playfield navy-graphite slate & belt trough.
-            for (int py = 0; py < H; py++)
-            {
-                int rowOff = (H - 1 - py) * W;
-                float y = (py + 0.5f) / Scale;
-                float rowR = bgBaseR[py];
-                float rowG = bgBaseG[py];
-                float rowB = bgBaseB[py];
-                bool inMidY = y > 32f && y < 414f;
-
-                for (int pxX = 0; pxX < W; pxX++)
-                {
-                    float x = (pxX + 0.5f) / Scale;
-
-                    // Fast path for flat interior playfield pixels (skips rounded-rect SDF sqrt for ~75% of image!).
-                    if (inMidY && x > 32f && x < 340f)
-                    {
-                        float dx = x - 186f;
-                        float dy = y - 246f;
-                        float centerGlow = 0f;
-                        float d2 = dx * dx + dy * dy * 1.15f;
-                        if (d2 < 10000f)
-                        {
-                            float g = 1f - d2 * 0.0001f;
-                            centerGlow = g * g * 18f;
-                        }
-
-                        // Subtle vertical brushed metallic micro-grain on dark graphite navy slate.
-                        uint h = (uint)(pxX * 374761393 + (py >> 2) * 668265263);
-                        h = (h ^ (h >> 13)) * 1274126177u;
-                        // Subtract in floating point so dark samples don't wrap to uint.MaxValue.
-                        float brush = ((h & 255) - 128f) * 0.018f;
-                        uint h2 = (uint)((pxX * 1597334677) ^ (py * 3812015801));
-                        float grain = ((h2 & 255) - 128f) * 0.009f;
-
-                        // Subtle dark vertical recess right behind the air cushion vent.
-                        float ventShadow = 0f;
-                        if (y > 205f && y < 292f && dx > -34f && dx < 34f)
-                        {
-                            float vx = 1f - Mathf.Abs(dx) / 34f;
-                            float vy = 1f - Mathf.Abs(y - 248f) / 44f;
-                            ventShadow = vx * vy * 6f;
-                        }
-
-                        byte r = ClampByte(rowR + centerGlow * 0.55f + brush + grain - ventShadow * 0.6f);
-                        byte gC = ClampByte(rowG + centerGlow * 0.85f + brush + grain - ventShadow * 0.4f);
-                        byte b = ClampByte(rowB + centerGlow * 1.18f + brush + grain);
-                        px[rowOff + pxX] = new Color32(r, gC, b, 255);
-                        continue;
-                    }
-
-                    // Outer rounded-rectangle chrome frame SDF.
-                    float sdOut = SdRoundRect(x, y, 186f, 240f, 183f, 237f, 20f);
-                    float dIn = -sdOut; // positive inside outer silhouette
-
-                    float fr, fg, fb;
-                    if (dIn < 0f)
-                    {
-                        // Medium-dark charcoal gutter matching reference outer surround + soft cast shadow.
-                        float sh = Mathf.Clamp01(1f + sdOut / 5f);
-                        float dark = sh * sh * 26f;
-                        float edgeTint = 78f - Mathf.Abs(y - 240f) * 0.045f - dark;
-                        fr = edgeTint;
-                        fg = edgeTint + 1f;
-                        fb = edgeTint + 3f;
-                    }
-                    else
-                    {
-                        // Playfield rounded interior aperture (x: 21..351, y: 25..423)
-                        float sdPlay = SdRoundRect(x, y, 186f, 224f, 165f, 199f, 9f);
-                        // Bottom skill belt trough aperture (x: 21..351, y: 425.5..456.5)
-                        float sdBelt = SdRoundRect(x, y, 186f, 441f, 165f, 15.5f, 5f);
-
-                        if (sdPlay < 0f)
-                        {
-                            // Playfield interior border with crisp AO bevel shadow.
-                            float wallDist = -sdPlay;
-                            float ao = wallDist < 12f ? (1f - wallDist / 12f) : 0f;
-                            ao *= ao;
-                            uint h = (uint)(pxX * 374761393 + (py >> 2) * 668265263);
-                            h = (h ^ (h >> 13)) * 1274126177u;
-                            float brush = ((h & 255) - 128f) * 0.018f;
-
-                            // Extra subtle dark lip shadow along top rail y=25..31 and bottom floor y=417..423
-                            float topAO = y < 34f ? (1f - (y - 25f) / 9f) : 0f;
-                            float botAO = y > 415f ? (1f - (423f - y) / 8f) : 0f;
-                            float shade = 1f - ao * 0.42f - topAO * topAO * 0.25f - botAO * botAO * 0.20f;
-
-                            fr = (rowR + brush) * shade;
-                            fg = (rowG + brush) * shade;
-                            fb = (rowB + brush) * shade;
-                            // Crisp dark recessed hairline directly at glass edge
-                            if (wallDist < 1.1f)
-                            {
-                                float k = wallDist / 1.1f;
-                                fr = Mathf.Lerp(10f, fr, k);
-                                fg = Mathf.Lerp(14f, fg, k);
-                                fb = Mathf.Lerp(19f, fb, k);
-                            }
-                        }
-                        else if (sdBelt < 0f)
-                        {
-                            // Dark recessed conveyor trough housing behind scrolling silver skill buttons.
-                            float bDist = -sdBelt;
-                            float edgeSh = bDist < 4f ? (bDist / 4f) : 1f;
-                            float vNorm = (y - 425.5f) / 31f;
-                            float trough = 24f + Mathf.Sin(vNorm * Mathf.PI) * 14f;
-                            trough *= (0.45f + 0.55f * edgeSh);
-                            fr = trough;
-                            fg = trough + 3f;
-                            fb = trough + 6f;
-                        }
-                        else
-                        {
-                            // Dimensional double-beveled tubular chrome rail + recessed groove track.
-                            float lightBias = 1f - Mathf.Clamp01(((x + y * 0.65f) - 100f) / 560f) * 0.22f;
-                            EvalChromeRail(dIn, sdPlay, sdBelt, x, y, lightBias, out fr, out fg, out fb);
-                        }
-                    }
-
-                    px[rowOff + pxX] = new Color32(ClampByte(fr), ClampByte(fg), ClampByte(fb), 255);
-                }
-            }
-
-            // Pass 2: Machined chrome side & top rail clamp brackets + jade LED indicators + chevrons.
-            StampRailClamp(px, W, H, 11.5f, 66f, 18.5f, 26f, true, true);
-            StampRailClamp(px, W, H, 360.5f, 66f, 18.5f, 26f, true, true);
-            StampRailClamp(px, W, H, 11.5f, 212f, 18.5f, 20f, true, false);
-            StampRailClamp(px, W, H, 360.5f, 212f, 18.5f, 20f, true, false);
-            StampRailClamp(px, W, H, 11.5f, 286f, 19.5f, 34f, true, false);
-            StampRailClamp(px, W, H, 360.5f, 286f, 19.5f, 34f, true, false);
-            StampRailClamp(px, W, H, 11.5f, 350f, 18.5f, 26f, true, true);
-            StampRailClamp(px, W, H, 360.5f, 350f, 18.5f, 26f, true, true);
-            // Horizontal top rail clamps flanking launcher.
-            StampRailClamp(px, W, H, 108f, 12.5f, 24f, 18.5f, false, false);
-            StampRailClamp(px, W, H, 264f, 12.5f, 24f, 18.5f, false, false);
-            // Separator end mounting tabs flanking belt trough divider.
-            StampSeparatorBar(px, W, H);
-
-            // Tiny jade chevrons on top bezel flanking the launcher (<< left, >> right).
-            StampChevron(px, W, H, 146.5f, 17f, -1f);
-            StampChevron(px, W, H, 152.5f, 17f, -1f);
-            StampChevron(px, W, H, 219.5f, 17f, 1f);
-            StampChevron(px, W, H, 225.5f, 17f, 1f);
-
-            // Subtle jade channel micro-ticks near mid vertical rails.
-            StampJadeTick(px, W, H, 11.8f, 144f);
-            StampJadeTick(px, W, H, 360.2f, 144f);
-
-            // Pass 3: Multiplier scoop banks (backing steel plate, vertical steel divider fins,
-            // return pipes curving in front of lower fins into side rail manifolds, then brass-steel lips & plaques).
-            StampBankHousing(px, W, H, true);
-            StampBankHousing(px, W, H, false);
-
-            // Vertical divider fins & outer shoulder cheeks matching PinTable capsule coordinates.
-            StampOuterShoulder(px, W, H, true);
-            StampOuterShoulder(px, W, H, false);
-            for (int i = 0; i < 6; i++)
-            {
-                StampDividerFin(px, W, H, DividerX[i], DividerTopY[i], DividerBotY[i]);
-            }
-
-            // 6 curved glass-chrome return pipes exiting beneath each scoop into the side rail manifolds.
-            StampReturnPipe(px, W, H, 43f, 269f, 277.5f, true);
-            StampReturnPipe(px, W, H, 87.5f, 277f, 285.5f, true);
-            StampReturnPipe(px, W, H, 133f, 285f, 293.5f, true);
-            StampReturnPipe(px, W, H, 239f, 285f, 293.5f, false);
-            StampReturnPipe(px, W, H, 284.5f, 277f, 285.5f, false);
-            StampReturnPipe(px, W, H, 329f, 269f, 277.5f, false);
-
-            // 6 brass-steel curved cradle lips & circular dark plaques with crisp analytic vector glyphs.
-            for (int s = 0; s < 6; s++)
-            {
-                float brassMix = (s == 0 || s == 5) ? 1.0f : (s == 1 || s == 4) ? 0.72f : 0.34f;
-                StampScoopPlaque(px, W, H, PlaqueCenters[s].x, PlaqueCenters[s].y, PlaqueDigits[s], brassMix);
-            }
-
-            // Pass 4: Static top-center launcher chrome shroud / semicircular turret collar.
-            StampLauncherShroud(px, W, H);
-
-            // Small machined screws on corner mounts and bank plates.
-            StampScrew(px, W, H, 25f, 230f, 1.8f);
-            StampScrew(px, W, H, 347f, 230f, 1.8f);
-            StampScrew(px, W, H, 25f, 266f, 1.7f);
-            StampScrew(px, W, H, 347f, 266f, 1.7f);
-            StampScrew(px, W, H, 65f, 248f, 1.4f);
-            StampScrew(px, W, H, 110f, 256f, 1.4f);
-            StampScrew(px, W, H, 262f, 256f, 1.4f);
-            StampScrew(px, W, H, 307f, 248f, 1.4f);
-
-            var tex = new Texture2D(W, H, TextureFormat.RGBA32, false)
-            {
-                name = "PinView_Board",
-                wrapMode = TextureWrapMode.Clamp,
-                filterMode = FilterMode.Bilinear
-            };
-            tex.SetPixels32(px);
-            tex.Apply(false, true);
+            var tex = new Texture2D(w,h,TextureFormat.RGBA32,false) {
+                wrapMode = TextureWrapMode.Clamp, filterMode = FilterMode.Bilinear };
+            tex.SetPixels32(pixels);
+            tex.Apply(false,true);
             return tex;
         }
 
-        private static void EvalChromeRail(float dIn, float sdPlay, float sdBelt, float x, float y, float lightBias, out float r, out float g, out float b)
+        // Faint guides follow the collision geometry and the exact return paths.
+        private static Texture2D BuildBoardTex(PipePath[] paths)
         {
-            // Horizontal steel plate separating playfield & belt trough.
-            if (y > 422.5f && y < 426.2f && x > 18f && x < 354f)
+            const int w = BoardTexW, h = BoardTexH;
+            var pixels = new Color32[w*h];
+            for (int iy=0; iy<h; iy++)
+            for (int ix=0; ix<w; ix++)
             {
-                float t = (y - 422.5f) / 3.7f;
-                float spec = Mathf.Exp(-((t - 0.24f) * (t - 0.24f)) / 0.045f);
-                float baseV = (108f + spec * 124f - t * 66f) * lightBias;
-                r = baseV; g = baseV + 3f; b = baseV + 7f;
-                return;
+                float x=(ix+.5f)/Scale, y=(iy+.5f)/Scale;
+                float dx=(x-186)/186, dy=(y-206)/262;
+                float light = Mathf.Clamp01(1 - .64f*dx*dx - dy*dy);
+                Color32 c = new Color32(5,12,24,255);
+                c = BlendRgb(c,9,30,50,light);
+                float grid = Mathf.Min(Mathf.Abs(Mathf.Repeat(x-18,48)-24),Mathf.Abs(Mathf.Repeat(y+24,48)-24));
+                if (grid < .48f) c = BlendRgb(c,80,134,159,(.48f-grid)*.16f);
+                float edge = Mathf.Min(x-LeftWall,RightWall-x);
+                if (edge < 0 || y < TopWall || y > 420) c = BlendRgb(c,3,9,18,.68f);
+                if (Mathf.Abs(edge) < .55f) c = BlendRgb(c,95,149,169,.39f);
+                if (Mathf.Abs(y-TopWall) < .42f && edge>0 && x%8 < 4) c=BlendRgb(c,126,176,196,.34f);
+                if (y >= 420 && edge>=0) c = BlendRgb(c,9,20,32,.75f);
+                pixels[(h-iy-1)*w+ix]=c;
             }
 
-            float v;
-            if (dIn < 1.0f)
+            void Stroke(Vector2 a, Vector2 b, float r, Color color)
             {
-                // Outer crisp dark steel boundary outline.
-                v = 24f + dIn * 24f;
-                r = v; g = v + 2f; b = v + 5f;
-                return;
-            }
-            if (dIn < 7.8f)
-            {
-                // Primary outer chrome tubular pipe (cross-section specular ribbon).
-                float t = (dIn - 1.0f) / 6.8f;
-                float cyl = Mathf.Sin(t * Mathf.PI);
-                float spec1 = Mathf.Exp(-((t - 0.30f) * (t - 0.30f)) / 0.025f);
-                float spec2 = Mathf.Exp(-((t - 0.72f) * (t - 0.72f)) / 0.04f) * 0.32f;
-                v = (38f + cyl * 112f + spec1 * 118f + spec2 * 70f) * lightBias;
-                r = v; g = v + 3f; b = v + 8f;
-                return;
-            }
-            if (dIn < 10.6f)
-            {
-                // Recessed dark channel track where pipe light dots race upward to launcher!
-                float t = (dIn - 7.8f) / 2.8f;
-                float groove = Mathf.Sin(t * Mathf.PI);
-                v = 24f + (1f - groove) * 18f;
-                r = v; g = v + 3f; b = v + 7f;
-                return;
-            }
-            if (dIn < 15.8f)
-            {
-                // Inner secondary chrome pipe flange.
-                float t = (dIn - 10.6f) / 5.2f;
-                float cyl = Mathf.Sin(t * Mathf.PI);
-                float spec = Mathf.Exp(-((t - 0.28f) * (t - 0.28f)) / 0.032f);
-                v = (46f + cyl * 96f + spec * 102f) * lightBias;
-                r = v; g = v + 3f; b = v + 7f;
-                return;
-            }
-
-            // Inner header/bezel brushed steel plate (top header y:18..25 and bevel around apertures).
-            float edge = Mathf.Min(sdPlay, sdBelt);
-            float rim = edge < 2.2f ? (1f - edge / 2.2f) : 0f;
-            float baseSteel = (70f + rim * 102f) * lightBias;
-            if (y < 25f && x > 22f && x < 350f)
-            {
-                float ty = (y - 18f) / 7f;
-                baseSteel = (58f + Mathf.Sin(Mathf.Clamp01(ty) * Mathf.PI) * 34f + rim * 76f) * lightBias;
-            }
-            r = baseSteel; g = baseSteel + 4f; b = baseSteel + 9f;
-        }
-
-        private static void StampRailClamp(Color32[] px, int W, int H, float cx, float cy, float w, float h, bool vertical, bool jadeSlit)
-        {
-            float hw = w * 0.5f;
-            float hh = h * 0.5f;
-            GetBounds(cx - hw - 3f, cy - hh - 3f, cx + hw + 3f, cy + hh + 3f, W, H, out int x0, out int x1, out int y0, out int y1);
-            for (int py = y0; py <= y1; py++)
-            {
-                float y = (py + 0.5f) / Scale;
-                int row = (H - 1 - py) * W;
-                for (int pxX = x0; pxX <= x1; pxX++)
+                float pad = r+.5f;
+                GetBounds(Mathf.Min(a.x,b.x)-pad,Mathf.Min(a.y,b.y)-pad,
+                          Mathf.Max(a.x,b.x)+pad,Mathf.Max(a.y,b.y)+pad,w,h,
+                          out int x0,out int x1,out int y0,out int y1);
+                for (int py=y0;py<=y1;py++)
+                for (int px=x0;px<=x1;px++)
                 {
-                    float x = (pxX + 0.5f) / Scale;
-                    float sd = SdRoundRect(x, y, cx, cy, hw, hh, 2.4f);
-                    if (sd > 1.5f) continue;
-
-                    if (sd > 0.35f)
-                    {
-                        float sh = (1f - (sd - 0.35f) / 1.15f) * 0.50f;
-                        px[row + pxX] = BlendRgb(px[row + pxX], 12f, 16f, 20f, sh);
-                        continue;
-                    }
-
-                    float aa = Mathf.Clamp01(0.5f - sd * 1.4f);
-                    float u = vertical ? (y - (cy - hh)) / h : (x - (cx - hw)) / w;
-                    float v = vertical ? (x - (cx - hw)) / w : (y - (cy - hh)) / h;
-                    float sheen = Mathf.Exp(-((u - 0.25f) * (u - 0.25f)) / 0.045f);
-                    float edgeDark = (Mathf.Min(u, 1f - u) < 0.14f) ? 0.58f : 1f;
-                    float steel = (96f + Mathf.Sin(v * Mathf.PI) * 52f + sheen * 88f) * edgeDark;
-
-                    float r = steel, g = steel + 3f, b = steel + 7f;
-                    // Recessed vertical seam groove
-                    if (Mathf.Abs(u - 0.5f) < 0.055f)
-                    {
-                        r *= 0.48f; g *= 0.50f; b *= 0.54f;
-                    }
-                    // Optional tiny jade LED slit indicator
-                    if (jadeSlit && vertical && Mathf.Abs(x - cx) < 1.3f && Mathf.Abs(y - cy) < 5.6f)
-                    {
-                        float jt = 1f - Mathf.Abs(y - cy) / 5.6f;
-                        r = Mathf.Lerp(r, 98f, 0.72f * jt);
-                        g = Mathf.Lerp(g, 240f, 0.85f * jt);
-                        b = Mathf.Lerp(b, 198f, 0.82f * jt);
-                    }
-                    px[row + pxX] = BlendRgb(px[row + pxX], r, g, b, aa);
+                    float dist=DistToSeg(new Vector2((px+.5f)/Scale,(py+.5f)/Scale),a,b);
+                    int at=(h-py-1)*w+px;
+                    pixels[at]=BlendRgb(pixels[at],color.r*255,color.g*255,color.b*255,
+                        Mathf.Clamp01(.5f+(r-dist)*Scale)*color.a);
                 }
             }
 
-            if (vertical)
+            foreach (PipePath path in paths)
             {
-                StampScrew(px, W, H, cx, cy - hh + 4.2f, 1.35f);
-                StampScrew(px, W, H, cx, cy + hh - 4.2f, 1.35f);
+                for (int j=1;j<path.pts.Length;j++)
+                    Stroke(path.pts[j-1],path.pts[j],.54f,new Color(.085f,.19f,.25f,.68f));
             }
-            else
-            {
-                StampScrew(px, W, H, cx - hw + 4.5f, cy, 1.35f);
-                StampScrew(px, W, H, cx + hw - 4.5f, cy, 1.35f);
-            }
-        }
 
-        private static void StampSeparatorBar(Color32[] px, int W, int H)
-        {
-            GetBounds(16f, 421.5f, 356f, 428.5f, W, H, out int x0, out int x1, out int y0, out int y1);
-            for (int py = y0; py <= y1; py++)
+            foreach (var slot in PinTable.Slots)
             {
-                float y = (py + 0.5f) / Scale;
-                int row = (H - 1 - py) * W;
-                float t = (y - 422.5f) / 3.8f;
-                for (int pxX = x0; pxX <= x1; pxX++)
+                Vector2 a=slot.tip, b=slot.foot;
+                Stroke(a,b,2.75f,new Color(.36f,.55f,.65f,.86f));
+                Stroke(a,b,2.05f,new Color(.079f,.17f,.235f));
+                Stroke(a+Vector2.up*1.5f,a+Vector2.up*8,.52f,new Color(.56f,.92f,1,.68f));
+
+                Vector2 center=slot.mouth;
+                float halfWidth=(slot.right-slot.left)*.34f;
+                Vector2 left=new Vector2(center.x-halfWidth,center.y+8);
+                Stroke(left,left+Vector2.right*(2*halfWidth),.68f,new Color(.25f,.64f,.75f,.68f));
+                GetBounds(center.x-14,center.y-10,center.x+14,center.y+10,w,h,
+                    out int x0,out int x1,out int y0,out int y1);
+                for (int py=y0;py<=y1;py++)
+                for (int px=x0;px<=x1;px++)
                 {
-                    float x = (pxX + 0.5f) / Scale;
-                    if (y < 422.5f)
-                    {
-                        float ao = Mathf.Clamp01((y - 421.5f)) * 0.35f;
-                        px[row + pxX] = BlendRgb(px[row + pxX], 8f, 11f, 15f, ao);
-                        continue;
-                    }
-                    if (y > 426.3f)
-                    {
-                        float ao = Mathf.Clamp01(1f - (y - 426.3f) / 2.2f) * 0.60f;
-                        px[row + pxX] = BlendRgb(px[row + pxX], 8f, 10f, 14f, ao);
-                        continue;
-                    }
-                    float spec = Mathf.Exp(-((t - 0.24f) * (t - 0.24f)) / 0.045f);
-                    float endCap = (x < 25f || x > 347f) ? 1.15f : 1f;
-                    float v = (102f + spec * 128f - t * 62f) * endCap;
-                    px[row + pxX] = new Color32(ClampByte(v), ClampByte(v + 3f), ClampByte(v + 8f), 255);
+                    float x=(px+.5f)/Scale-center.x, y=(py+.5f)/Scale-center.y;
+                    float gd=EvalMultiplierGlyphDist(x*.80f,y*.80f,slot.multiplier);
+                    int at=(h-py-1)*w+px;
+                    pixels[at]=BlendRgb(pixels[at],211,239,251,(.88f-gd)*3f);
                 }
             }
-        }
-
-        private static void StampChevron(Color32[] px, int W, int H, float cx, float cy, float dir)
-        {
-            GetBounds(cx - 5f, cy - 5f, cx + 5f, cy + 5f, W, H, out int x0, out int x1, out int y0, out int y1);
-            Vector2 tip = new Vector2(cx + dir * 2.1f, cy);
-            Vector2 top = new Vector2(cx - dir * 1.4f, cy - 2.6f);
-            Vector2 bot = new Vector2(cx - dir * 1.4f, cy + 2.6f);
-            for (int py = y0; py <= y1; py++)
-            {
-                float y = (py + 0.5f) / Scale;
-                int row = (H - 1 - py) * W;
-                for (int pxX = x0; pxX <= x1; pxX++)
-                {
-                    float x = (pxX + 0.5f) / Scale;
-                    Vector2 p = new Vector2(x, y);
-                    float d = Mathf.Min(DistToSeg(p, top, tip), DistToSeg(p, bot, tip));
-                    if (d > 1.8f) continue;
-                    float aa = Mathf.Clamp01((1.05f - d) * 2.2f);
-                    float glow = Mathf.Clamp01(1f - d / 1.8f) * 0.35f;
-                    px[row + pxX] = BlendRgb(px[row + pxX], 112f, 240f, 204f, Mathf.Max(aa, glow));
-                }
-            }
-        }
-
-        private static void StampJadeTick(Color32[] px, int W, int H, float cx, float cy)
-        {
-            GetBounds(cx - 3f, cy - 8f, cx + 3f, cy + 8f, W, H, out int x0, out int x1, out int y0, out int y1);
-            for (int py = y0; py <= y1; py++)
-            {
-                float y = (py + 0.5f) / Scale;
-                int row = (H - 1 - py) * W;
-                float dy = Mathf.Abs(y - cy);
-                if (dy > 6f) continue;
-                float fy = 1f - dy / 6f;
-                for (int pxX = x0; pxX <= x1; pxX++)
-                {
-                    float x = (pxX + 0.5f) / Scale;
-                    float dx = Mathf.Abs(x - cx);
-                    if (dx > 1.6f) continue;
-                    float fx = 1f - dx / 1.6f;
-                    px[row + pxX] = BlendRgb(px[row + pxX], 102f, 236f, 198f, fx * fy * 0.85f);
-                }
-            }
-        }
-
-        private static void StampBankHousing(Color32[] px, int W, int H, bool left)
-        {
-            // Dark recessed machined steel manifold plate behind each 3-scoop bank, sealing cleanly above pipes.
-            float xMin = left ? 20f : 213f;
-            float xMax = left ? 159f : 352f;
-            GetBounds(xMin - 2f, 224f, xMax + 2f, 304f, W, H, out int x0, out int x1, out int y0, out int y1);
-            for (int py = y0; py <= y1; py++)
-            {
-                float y = (py + 0.5f) / Scale;
-                int row = (H - 1 - py) * W;
-                for (int pxX = x0; pxX <= x1; pxX++)
-                {
-                    float x = (pxX + 0.5f) / Scale;
-                    float sx = left ? x : (372f - x);
-                    if (sx < 20f || sx > 158.5f) continue;
-
-                    // Interpolated stepped top profile matching scoop pockets & sloped underside shield.
-                    float topY;
-                    if (sx < 65f) topY = Mathf.Lerp(232f, 240f, (sx - 20f) / 45f);
-                    else if (sx < 110f) topY = Mathf.Lerp(240f, 248f, (sx - 65f) / 45f);
-                    else topY = Mathf.Lerp(248f, 255f, (sx - 110f) / 48.5f);
-
-                    float botY;
-                    if (sx < 65f) botY = Mathf.Lerp(283f, 289f, (sx - 20f) / 45f);
-                    else if (sx < 110f) botY = Mathf.Lerp(289f, 295f, (sx - 65f) / 45f);
-                    else botY = Mathf.Lerp(295f, 298f, (sx - 110f) / 48.5f);
-
-                    // Rounded inner-bottom corner near the air cushion gap.
-                    if (sx > 142f && y > 280f)
-                    {
-                        float dCorner = Vector2.Distance(new Vector2(sx, y), new Vector2(142f, 282f));
-                        if (dCorner > 16.5f) continue;
-                    }
-
-                    if (y < topY - 4f || y > botY + 8f) continue;
-
-                    if (y > botY)
-                    {
-                        float sh = Mathf.Clamp01(1f - (y - botY) / 8f);
-                        px[row + pxX] = BlendRgb(px[row + pxX], 8f, 11f, 16f, sh * sh * 0.58f);
-                        continue;
-                    }
-
-                    if (y < topY)
-                    {
-                        // Soft inner dark recess cavity shading at top lip of each scoop.
-                        float k = Mathf.Clamp01(1f - (topY - y) / 4f);
-                        px[row + pxX] = BlendRgb(px[row + pxX], 14f, 18f, 25f, k * 0.55f);
-                        continue;
-                    }
-
-                    float vt = (y - topY) / Mathf.Max(1f, botY - topY);
-                    // Metallic brushed slate housing transitioning to darker underside bevel.
-                    float baseV = 74f + (1f - vt) * 32f - (vt > 0.85f ? (vt - 0.85f) * 260f : 0f);
-                    if (botY - y < 2.2f)
-                    {
-                        // Crisp underside chrome lip edge matching PinTable underside shield capsule.
-                        float lt = 1f - (botY - y) / 2.2f;
-                        baseV = Mathf.Lerp(baseV, 165f - lt * 95f, 0.72f);
-                    }
-                    px[row + pxX] = new Color32(ClampByte(baseV), ClampByte(baseV + 5f), ClampByte(baseV + 11f), 255);
-                }
-            }
-        }
-
-        private static void StampOuterShoulder(Color32[] px, int W, int H, bool left)
-        {
-            float cx = left ? 25f : 347f;
-            GetBounds(cx - 8f, 213f, cx + 8f, 286f, W, H, out int x0, out int x1, out int y0, out int y1);
-            for (int py = y0; py <= y1; py++)
-            {
-                float y = (py + 0.5f) / Scale;
-                int row = (H - 1 - py) * W;
-                for (int pxX = x0; pxX <= x1; pxX++)
-                {
-                    float x = (pxX + 0.5f) / Scale;
-                    float sx = left ? x : (372f - x);
-                    float w = y < 238f ? Mathf.Lerp(6.2f, 8.6f, (y - 216f) / 22f) : 8.6f;
-                    float dx = sx - 21f;
-                    if (dx < -0.5f || dx > w + 2f || y < 215f || y > 282f) continue;
-
-                    // Slanted rounded shoulder top
-                    float topCut = 216f + Mathf.Max(0f, dx - 1.5f) * 1.15f;
-                    if (y < topCut - 1.4f) continue;
-
-                    if (dx > w || y < topCut)
-                    {
-                        float sd = Mathf.Max(dx - w, topCut - y);
-                        float sh = Mathf.Clamp01(1f - sd / 1.8f) * 0.48f;
-                        px[row + pxX] = BlendRgb(px[row + pxX], 10f, 13f, 18f, sh);
-                        continue;
-                    }
-
-                    float nt = dx / w;
-                    float cyl = Mathf.Sin(nt * Mathf.PI);
-                    float spec = Mathf.Exp(-((nt - 0.30f) * (nt - 0.30f)) / 0.045f);
-                    float v = 86f + cyl * 54f + spec * 90f;
-                    if (y < topCut + 2.2f) v += 52f * (1f - (y - topCut) / 2.2f);
-                    if (dx > w - 1.2f) v *= 0.46f;
-                    px[row + pxX] = new Color32(ClampByte(v), ClampByte(v + 4f), ClampByte(v + 9f), 255);
-                }
-            }
-        }
-
-        private static void StampDividerFin(Color32[] px, int W, int H, float xMid, float topY, float botY)
-        {
-            const float HalfCap = 3.2f;
-            GetBounds(xMid - 8.5f, topY - 6f, xMid + 8.5f, botY + 4f, W, H, out int x0, out int x1, out int y0, out int y1);
-            for (int py = y0; py <= y1; py++)
-            {
-                float y = (py + 0.5f) / Scale;
-                int row = (H - 1 - py) * W;
-                for (int pxX = x0; pxX <= x1; pxX++)
-                {
-                    float x = (pxX + 0.5f) / Scale;
-                    float dx = Mathf.Abs(x - xMid);
-
-                    float finHalf = y < topY + 20f
-                        ? Mathf.Lerp(HalfCap, 5.2f, Mathf.Clamp01((y - topY) / 20f))
-                        : 5.2f;
-
-                    float sd;
-                    if (y < topY)
-                    {
-                        sd = Vector2.Distance(new Vector2(x, y), new Vector2(xMid, topY)) - HalfCap;
-                    }
-                    else if (y > botY)
-                    {
-                        sd = Mathf.Max(dx - finHalf, y - botY);
-                    }
-                    else
-                    {
-                        sd = dx - finHalf;
-                    }
-
-                    if (sd > 2.4f) continue;
-                    if (sd > 0.3f)
-                    {
-                        float sh = Mathf.Clamp01(1f - (sd - 0.3f) / 2.1f) * 0.52f;
-                        px[row + pxX] = BlendRgb(px[row + pxX], 10f, 13f, 18f, sh);
-                        continue;
-                    }
-
-                    float aa = Mathf.Clamp01(0.55f - sd * 1.6f);
-                    float nt = ((x - xMid) + finHalf) / (finHalf * 2f); // 0..1 across width
-                    float spec = Mathf.Exp(-((nt - 0.30f) * (nt - 0.30f)) / 0.048f);
-                    float edge = (nt < 0.14f || nt > 0.86f) ? 0.52f : 1f;
-                    float v = (88f + Mathf.Sin(nt * Mathf.PI) * 58f + spec * 96f) * edge;
-
-                    // Bright rounded chrome tip cap at exact physics divider top!
-                    if (y < topY + 3.5f)
-                    {
-                        float ct = Mathf.Clamp01(1f - Vector2.Distance(new Vector2(x, y), new Vector2(xMid - 0.8f, topY - 0.8f)) / 4.2f);
-                        v += ct * 88f;
-                    }
-
-                    // Crisp dark center slit groove running down upper plate.
-                    if (y > topY + 7f && y < topY + 28f && dx < 0.72f)
-                    {
-                        v *= 0.45f;
-                    }
-
-                    px[row + pxX] = BlendRgb(px[row + pxX], v, v + 4f, v + 9f, aa);
-                }
-            }
-        }
-
-        private static void StampReturnPipe(Color32[] px, int W, int H, float startX, float startY, float horizY, bool left)
-        {
-            // Smooth rounded glass-chrome pipe elbow from beneath plaque straight into side rail flange at x=21 or x=351.
-            float elbowR = Mathf.Min(9f, horizY - startY);
-            float bendY = horizY - elbowR;
-            float railX = left ? 21f : 351f;
-            float dir = left ? -1f : 1f;
-            float arcCx = startX + dir * elbowR;
-            float arcCy = bendY;
-
-            const float OuterR = 3.6f;
-            float minX = Mathf.Min(startX, railX) - 6f;
-            float maxX = Mathf.Max(startX, railX) + 6f;
-            GetBounds(minX, startY - 3f, maxX, horizY + 6f, W, H, out int x0, out int x1, out int y0, out int y1);
-
-            for (int py = y0; py <= y1; py++)
-            {
-                float y = (py + 0.5f) / Scale;
-                int row = (H - 1 - py) * W;
-                for (int pxX = x0; pxX <= x1; pxX++)
-                {
-                    float x = (pxX + 0.5f) / Scale;
-
-                    // Distance and normalized cross-section t in [-1, 1] (top/left = -1, bottom/right = +1).
-                    float d;
-                    float tAcross;
-                    if (y < bendY && (left ? x >= arcCx : x <= arcCx))
-                    {
-                        d = Mathf.Abs(x - startX);
-                        tAcross = (x - startX) / OuterR;
-                    }
-                    else if ((left ? x >= arcCx : x <= arcCx) && y >= bendY)
-                    {
-                        float rx = x - arcCx;
-                        float ry = y - arcCy;
-                        float distC = Mathf.Sqrt(rx * rx + ry * ry);
-                        d = Mathf.Abs(distC - elbowR);
-                        tAcross = (distC - elbowR) / OuterR;
-                    }
-                    else
-                    {
-                        d = Mathf.Abs(y - horizY);
-                        tAcross = (y - horizY) / OuterR;
-                    }
-
-                    if (d > OuterR + 2.2f) continue;
-                    if (d > OuterR + 0.35f)
-                    {
-                        float sh = Mathf.Clamp01(1f - (d - OuterR) / 2.2f) * 0.58f;
-                        px[row + pxX] = BlendRgb(px[row + pxX], 6f, 9f, 13f, sh);
-                        continue;
-                    }
-
-                    // Glass-steel hollow conduit cross-section: bright top/rim glass specular + dark hollow core.
-                    float u = d / OuterR; // 0 center .. 1 wall
-                    float aa = Mathf.Clamp01((OuterR + 0.45f - d) * 1.8f);
-                    float r, g, b;
-                    if (u > 0.72f)
-                    {
-                        // Outer chrome tube rim
-                        float rimBias = tAcross < 0f ? 1.25f : 0.72f;
-                        float v = (128f + (1f - (u - 0.72f) / 0.28f) * 58f) * rimBias;
-                        r = v; g = v + 4f; b = v + 10f;
-                    }
-                    else
-                    {
-                        // Hollow dark glass lumen with bright upper specular glass streak.
-                        float core = 24f + (1f - u) * 14f;
-                        float glassSpec = Mathf.Exp(-((tAcross + 0.38f) * (tAcross + 0.38f)) / 0.055f);
-                        float botBounce = Mathf.Exp(-((tAcross - 0.52f) * (tAcross - 0.52f)) / 0.08f) * 0.32f;
-                        r = core + glassSpec * 155f + botBounce * 65f;
-                        g = core + 6f + glassSpec * 170f + botBounce * 78f;
-                        b = core + 13f + glassSpec * 185f + botBounce * 92f;
-                    }
-
-                    // Machined flange ring where pipe joins side chrome rail.
-                    if (Mathf.Abs(x - railX) < 3.5f)
-                    {
-                        float ft = Mathf.Abs(x - railX) / 3.5f;
-                        float fl = 130f + Mathf.Exp(-((tAcross + 0.32f) * (tAcross + 0.32f)) / 0.08f) * 90f - ft * 42f;
-                        r = Mathf.Lerp(r, fl, 0.85f);
-                        g = Mathf.Lerp(g, fl + 4f, 0.85f);
-                        b = Mathf.Lerp(b, fl + 8f, 0.85f);
-                    }
-
-                    px[row + pxX] = BlendRgb(px[row + pxX], r, g, b, aa);
-                }
-            }
-        }
-
-        private static void StampScoopPlaque(Color32[] px, int W, int H, float cx, float cy, int digit, float brassMix)
-        {
-            const float CollarOuter = 16.0f;
-            const float PlaqueR = 12.6f;
-            const float FaceR = 10.6f;
-
-            GetBounds(cx - 19f, cy - 16f, cx + 19f, cy + 19f, W, H, out int x0, out int x1, out int y0, out int y1);
-            for (int py = y0; py <= y1; py++)
-            {
-                float y = (py + 0.5f) / Scale;
-                int row = (H - 1 - py) * W;
-                float dy = y - cy;
-                for (int pxX = x0; pxX <= x1; pxX++)
-                {
-                    float x = (pxX + 0.5f) / Scale;
-                    float dx = x - cx;
-                    float d = Mathf.Sqrt(dx * dx + dy * dy);
-
-                    // Warm brushed brass-steel curved cradle lip wrapping around bottom half of plaque.
-                    if (d > PlaqueR - 0.5f && d < CollarOuter + 2.2f && dy > -3.5f)
-                    {
-                        float topMask = Mathf.Clamp01((dy + 3.5f) / 3.2f);
-                        if (d > CollarOuter + 0.3f)
-                        {
-                            float sh = Mathf.Clamp01(1f - (d - CollarOuter) / 2.0f) * 0.52f * topMask;
-                            px[row + pxX] = BlendRgb(px[row + pxX], 8f, 10f, 14f, sh);
-                        }
-                        else
-                        {
-                            float t = (d - PlaqueR) / (CollarOuter - PlaqueR);
-                            float cyl = Mathf.Sin(Mathf.Clamp01(t) * Mathf.PI);
-                            float ang = Mathf.Atan2(dy, dx);
-                            float spec = Mathf.Pow(Mathf.Max(0f, Mathf.Cos(ang - 0.9f)), 3f) * 0.65f +
-                                         Mathf.Pow(Mathf.Max(0f, Mathf.Cos(ang - 2.3f)), 3f) * 0.45f;
-                            float brR = Mathf.Lerp(148f, 212f, brassMix);
-                            float brG = Mathf.Lerp(152f, 174f, brassMix);
-                            float brB = Mathf.Lerp(158f, 106f, brassMix);
-                            float gain = 0.48f + cyl * 0.52f + spec * 0.45f;
-                            float aa = Mathf.Clamp01((CollarOuter + 0.4f - d) * 1.8f) * topMask;
-                            px[row + pxX] = BlendRgb(px[row + pxX], brR * gain, brG * gain, brB * gain, aa);
-                        }
-                    }
-
-                    // Circular plaque body.
-                    if (d > PlaqueR + 1.8f) continue;
-                    if (d > PlaqueR + 0.25f)
-                    {
-                        float sh = Mathf.Clamp01(1f - (d - PlaqueR) / 1.6f) * 0.62f;
-                        px[row + pxX] = BlendRgb(px[row + pxX], 6f, 8f, 12f, sh);
-                        continue;
-                    }
-
-                    float aaP = Mathf.Clamp01((PlaqueR + 0.4f - d) * 2.0f);
-                    if (d > FaceR)
-                    {
-                        // Chrome beveled plaque rim.
-                        float rt = (d - FaceR) / (PlaqueR - FaceR);
-                        float sheen = Mathf.Clamp01((-dx - dy) / (PlaqueR * 1.4f));
-                        float rim = 84f + Mathf.Sin(rt * Mathf.PI) * 92f + sheen * 78f;
-                        px[row + pxX] = BlendRgb(px[row + pxX], rim, rim + 4f, rim + 10f, aaP);
-                        continue;
-                    }
-
-                    // Deep dark matte charcoal-navy face with subtle upper-left glossy glass highlight.
-                    float dome = 1f - (d / FaceR) * (d / FaceR);
-                    float glass = Mathf.Exp(-(((dx + 3.5f) * (dx + 3.5f) + (dy + 4.2f) * (dy + 4.2f)) / 42f));
-                    float fr = 15f + dome * 12f + glass * 24f;
-                    float fg = 19f + dome * 15f + glass * 28f;
-                    float fb = 25f + dome * 20f + glass * 36f;
-
-                    // Crisp white analytic SDF glyphs: ×8, ×4, ×2
-                    float gDist = EvalMultiplierGlyphDist(dx, dy, digit);
-                    if (gDist < 1.35f)
-                    {
-                        float shG = Mathf.Clamp01((1.2f - EvalMultiplierGlyphDist(dx - 0.35f, dy - 0.55f, digit)) * 2.0f);
-                        fr *= (1f - shG * 0.55f);
-                        fg *= (1f - shG * 0.55f);
-                        fb *= (1f - shG * 0.55f);
-                        float ga = Mathf.Clamp01((0.92f - gDist) * 2.7f);
-                        fr = Mathf.Lerp(fr, 246f, ga);
-                        fg = Mathf.Lerp(fg, 250f, ga);
-                        fb = Mathf.Lerp(fb, 255f, ga);
-                    }
-
-                    px[row + pxX] = new Color32(ClampByte(fr), ClampByte(fg), ClampByte(fb), 255);
-                }
-            }
+            foreach (var slot in PinTable.Slots)
+                Stroke(slot.outerFoot,slot.foot,1.1f,new Color(.22f,.4f,.51f));
+            return BakeTexture(w,h,pixels);
         }
 
         private static float EvalMultiplierGlyphDist(float dx, float dy, int digit)
@@ -1652,308 +907,43 @@ namespace Tide
             return Mathf.Min(dX, dDig);
         }
 
-        private static void StampLauncherShroud(Color32[] px, int W, int H)
-        {
-            const float Cx = 186f;
-            const float Cy = 22f;
-            GetBounds(Cx - 28f, 3f, Cx + 28f, 48f, W, H, out int x0, out int x1, out int y0, out int y1);
-            for (int py = y0; py <= y1; py++)
-            {
-                float y = (py + 0.5f) / Scale;
-                int row = (H - 1 - py) * W;
-                float dy = y - Cy;
-                for (int pxX = x0; pxX <= x1; pxX++)
-                {
-                    float x = (pxX + 0.5f) / Scale;
-                    float dx = x - Cx;
-                    float d = Mathf.Sqrt(dx * dx + dy * dy);
-                    if (d > 24.5f) continue;
-
-                    // Outer dark drop shadow casting onto playfield slate.
-                    if (d > 20.6f)
-                    {
-                        float sh = Mathf.Clamp01(1f - (d - 20.6f) / 3.9f) * 0.55f;
-                        px[row + pxX] = BlendRgb(px[row + pxX], 6f, 9f, 14f, sh);
-                        continue;
-                    }
-
-                    // Keep bottom front open for sweeping barrel arc (+/-45 deg), forming an armored chrome horseshoe collar!
-                    float ang = Mathf.Atan2(dy, dx); // +PI/2 = straight down
-                    float downDiff = Mathf.Abs(ang - Mathf.PI * 0.5f);
-                    if (downDiff < 0.90f && d > 11.2f && y > Cy + 2f)
-                    {
-                        if (d < 16f)
-                        {
-                            // Subtle dark recess shadow behind barrel sweep.
-                            float sh = Mathf.Clamp01(1f - (d - 11.2f) / 4.8f) * 0.42f;
-                            px[row + pxX] = BlendRgb(px[row + pxX], 8f, 11f, 16f, sh);
-                        }
-                        continue;
-                    }
-
-                    float aa = Mathf.Clamp01((20.8f - d) * 1.8f);
-                    if (d > 14.5f)
-                    {
-                        float rt = (d - 14.5f) / 6.1f;
-                        float cyl = Mathf.Sin(rt * Mathf.PI);
-                        float spec = Mathf.Exp(-((rt - 0.34f) * (rt - 0.34f)) / 0.045f);
-                        float lightAng = Mathf.Clamp01((-dx * 0.4f - dy * 0.7f) / 22f + 0.55f);
-                        float v = (68f + cyl * 78f + spec * 96f) * (0.65f + 0.35f * lightAng);
-                        // Recessed inner seam ring
-                        if (rt < 0.16f) v *= 0.52f;
-                        px[row + pxX] = BlendRgb(px[row + pxX], v, v + 3f, v + 8f, aa);
-                    }
-                    else
-                    {
-                        // Dark machined turret socket well.
-                        float wv = 22f + (1f - d / 14.5f) * 20f;
-                        px[row + pxX] = BlendRgb(px[row + pxX], wv, wv + 4f, wv + 9f, 1f);
-                    }
-                }
-            }
-
-            // Tiny rivets flanking top shroud ears.
-            StampScrew(px, W, H, 169f, 14f, 1.4f);
-            StampScrew(px, W, H, 203f, 14f, 1.4f);
-        }
-
-        private static void StampScrew(Color32[] px, int W, int H, float cx, float cy, float r)
-        {
-            GetBounds(cx - r - 1.2f, cy - r - 1.2f, cx + r + 1.2f, cy + r + 1.2f, W, H, out int x0, out int x1, out int y0, out int y1);
-            for (int py = y0; py <= y1; py++)
-            {
-                float y = (py + 0.5f) / Scale;
-                int row = (H - 1 - py) * W;
-                float dy = y - cy;
-                for (int pxX = x0; pxX <= x1; pxX++)
-                {
-                    float x = (pxX + 0.5f) / Scale;
-                    float dx = x - cx;
-                    float d = Mathf.Sqrt(dx * dx + dy * dy);
-                    if (d > r + 0.8f) continue;
-                    if (d > r)
-                    {
-                        px[row + pxX] = BlendRgb(px[row + pxX], 14f, 18f, 22f, (1f - (d - r) / 0.8f) * 0.72f);
-                        continue;
-                    }
-                    float t = d / r;
-                    float hi = Mathf.Clamp01((-dx - dy) / (r * 1.4f) + 0.35f);
-                    float v = 90f + hi * 115f - t * 38f;
-                    // Slotted diagonal groove across screw head
-                    if (Mathf.Abs(dx * 0.707f + dy * 0.707f) < r * 0.20f && d < r * 0.72f)
-                    {
-                        v *= 0.34f;
-                    }
-                    px[row + pxX] = BlendRgb(px[row + pxX], v, v + 3f, v + 6f, Mathf.Clamp01((r + 0.2f - d) * 3f));
-                }
-            }
-        }
-
-        // =====================================================================
-        // Dynamic Component Sprite Baking (3x cached procedural assets)
-        // =====================================================================
-
         private static Texture2D BuildPegTex(int size)
         {
-            // Covers 20x20 artboard units centered at (0,0), physical PinRadius = 5.0
-            var px = new Color32[size * size];
-            float half = size * 0.5f;
-            float unit = size / 20f; // 3 px per artboard unit
-
-            for (int py = 0; py < size; py++)
+            var pixels = new Color32[size*size];
+            for (int y=0;y<size;y++)
+            for (int x=0;x<size;x++)
             {
-                int row = (size - 1 - py) * size;
-                float y = (py + 0.5f - half) / unit;
-                for (int pxX = 0; pxX < size; pxX++)
-                {
-                    float x = (pxX + 0.5f - half) / unit;
-                    float d = Mathf.Sqrt(x * x + y * y);
-                    float sdSh = Mathf.Sqrt((x - 0.8f) * (x - 0.8f) + (y - 1.5f) * (y - 1.5f));
-
-                    float r = 0f, g = 0f, b = 0f, a = 0f;
-                    if (sdSh < 7.8f)
-                    {
-                        float s = 1f - sdSh / 7.8f;
-                        a = s * s * 0.62f;
-                        r = 6f; g = 9f; b = 13f;
-                    }
-
-                    const float PegR = 5.5f;
-                    if (d <= PegR + 0.55f)
-                    {
-                        float pa = Mathf.Clamp01((PegR + 0.45f - d) * 2.3f);
-                        float pr, pg, pb;
-                        if (d > 4.7f)
-                        {
-                            // Crisp outer dark steel rim.
-                            float hi = Mathf.Clamp01((-x - y) / 8f + 0.35f);
-                            float v = 36f + hi * 58f;
-                            pr = v; pg = v + 3f; pb = v + 7f;
-                        }
-                        else if (d > 3.35f)
-                        {
-                            // Bright chamfered chrome ring.
-                            float rt = (d - 3.35f) / 1.35f;
-                            float hi = Mathf.Clamp01((-x - y) / 5.5f + 0.5f);
-                            float arc = Mathf.Sin(rt * Mathf.PI);
-                            float v = 104f + arc * 64f + hi * 90f;
-                            pr = v; pg = v + 4f; pb = v + 9f;
-                        }
-                        else if (d > 1.75f)
-                        {
-                            // Recessed brushed dark steel inner well.
-                            float hi = Mathf.Clamp01((x + y) / 5.5f + 0.25f);
-                            float v = 34f + hi * 38f;
-                            pr = v; pg = v + 4f; pb = v + 8f;
-                        }
-                        else
-                        {
-                            // Center bright stainless bolt dimple.
-                            float ct = d / 1.75f;
-                            float spec = Mathf.Exp(-(((x + 0.55f) * (x + 0.55f) + (y + 0.55f) * (y + 0.55f)) / 0.55f));
-                            float v = 148f - ct * 42f + spec * 115f;
-                            pr = v; pg = v + 3f; pb = v + 8f;
-                        }
-
-                        float invA = 1f - pa;
-                        float outA = pa + a * invA;
-                        r = (pr * pa + r * a * invA) / Mathf.Max(0.001f, outA);
-                        g = (pg * pa + g * a * invA) / Mathf.Max(0.001f, outA);
-                        b = (pb * pa + b * a * invA) / Mathf.Max(0.001f, outA);
-                        a = outA;
-                    }
-
-                    px[row + pxX] = new Color32(ClampByte(r), ClampByte(g), ClampByte(b), ClampByte(a * 255f));
-                }
+                float dx=(x+.5f)/Scale-10, dy=(y+.5f)/Scale-10;
+                float r=Mathf.Sqrt(dx*dx+dy*dy);
+                Color c=Color.Lerp(new Color(.23f,.29f,.34f),new Color(.73f,.82f,.87f),
+                    Mathf.Clamp01(.40f-.10f*dx+.12f*dy));
+                float glint = Mathf.Exp(-((dx+.85f)*(dx+.85f)+(dy-.85f)*(dy-.85f))*1.8f);
+                c = Color.Lerp(c,Color.white,.52f*glint);
+                c.a=Mathf.Clamp01(3.2f-r);
+                pixels[y*size+x]=c;
             }
-
-            var tex = new Texture2D(size, size, TextureFormat.RGBA32, false)
-            {
-                name = "PinView_Peg",
-                wrapMode = TextureWrapMode.Clamp,
-                filterMode = FilterMode.Bilinear
-            };
-            tex.SetPixels32(px);
-            tex.Apply(false, true);
-            return tex;
+            return BakeTexture(size,size,pixels);
         }
 
-        private static Texture2D BuildLauncherTex(int w, int h)
+        private static Texture2D BuildLauncherTex(int w,int h)
         {
-            // Covers 28x36 artboard units; pivot (0,0) maps to artboard offset (14, 10) from top-left!
-            var px = new Color32[w * h];
-            for (int py = 0; py < h; py++)
+            var pixels=new Color32[w*h];
+            for (int y=0;y<h;y++)
+            for (int x=0;x<w;x++)
             {
-                int row = (h - 1 - py) * w;
-                float y = (py + 0.5f) / Scale - 10f; // -10 .. +26
-                for (int pxX = 0; pxX < w; pxX++)
-                {
-                    float x = (pxX + 0.5f) / Scale - 14f; // -14 .. +14
-
-                    float r = 0f, g = 0f, b = 0f, a = 0f;
-
-                    // Soft shadow underneath barrel.
-                    if (y > -2f && y < 23.5f && Mathf.Abs(x - 1.2f) < 8.5f)
-                    {
-                        float bw = Mathf.Lerp(8.5f, 6.2f, Mathf.Clamp01(y / 21f));
-                        float d = Mathf.Max(Mathf.Abs(x - 1.2f) - bw, y - 22.5f);
-                        if (d < 2.2f)
-                        {
-                            a = Mathf.Clamp01(1f - d / 2.2f) * 0.45f;
-                            r = 5f; g = 8f; b = 12f;
-                        }
-                    }
-
-                    // Tapered dark polished gunmetal barrel extending downward from pivot (0,0) to y=21.
-                    if (y >= -2f && y <= 21.8f)
-                    {
-                        float bt = Mathf.Clamp01(y / 21f);
-                        float halfW = Mathf.Lerp(7.8f, 5.4f, bt);
-                        float ax = Mathf.Abs(x);
-                        float sd = Mathf.Max(ax - halfW, y - 21.0f);
-                        if (sd <= 0.55f)
-                        {
-                            float ba = Mathf.Clamp01((0.45f - sd) * 2.2f);
-                            float nt = x / halfW; // -1..1
-                            float specL = Mathf.Exp(-((nt + 0.36f) * (nt + 0.36f)) / 0.08f);
-                            float specR = Mathf.Exp(-((nt - 0.72f) * (nt - 0.72f)) / 0.05f) * 0.45f;
-                            float v = 32f + (1f - nt * nt) * 28f + specL * 112f + specR * 70f;
-                            float br = v, bg = v + 4f, bb = v + 9f;
-
-                            // Chrome collar band near muzzle tip.
-                            if (y > 16.5f && y < 19.6f)
-                            {
-                                float cb = Mathf.Sin((y - 16.5f) / 3.1f * Mathf.PI);
-                                br += cb * (62f + specL * 78f);
-                                bg += cb * (65f + specL * 82f);
-                                bb += cb * (70f + specL * 88f);
-                            }
-                            // Dark recessed muzzle bore rim + faint warm core glint.
-                            if (y > 19.6f)
-                            {
-                                float inner = Mathf.Clamp01(1f - ax / (halfW * 0.76f));
-                                br = Mathf.Lerp(br * 0.5f, 138f, inner * 0.65f);
-                                bg = Mathf.Lerp(bg * 0.5f, 38f, inner * 0.55f);
-                                bb = Mathf.Lerp(bb * 0.5f, 52f, inner * 0.55f);
-                            }
-
-                            float inv = 1f - ba;
-                            float outA = ba + a * inv;
-                            r = (br * ba + r * a * inv) / Mathf.Max(0.001f, outA);
-                            g = (bg * ba + g * a * inv) / Mathf.Max(0.001f, outA);
-                            b = (bb * ba + b * a * inv) / Mathf.Max(0.001f, outA);
-                            a = outA;
-                        }
-                    }
-
-                    // Circular brushed steel pivot hub housing centered at exact (0,0).
-                    float dh = Mathf.Sqrt(x * x + y * y);
-                    if (dh <= 9.2f)
-                    {
-                        float ha = Mathf.Clamp01((9.0f - dh) * 2.1f);
-                        float hr, hg, hb;
-                        if (dh > 6.8f)
-                        {
-                            float hi = Mathf.Clamp01((-x - y) / 10f + 0.45f);
-                            float v = 92f + hi * 116f;
-                            hr = v; hg = v + 4f; hb = v + 9f;
-                        }
-                        else if (dh > 3.4f)
-                        {
-                            float v = 34f + (1f - dh / 6.8f) * 32f + Mathf.Clamp01((-x - y) / 12f) * 40f;
-                            hr = v; hg = v + 4f; hb = v + 8f;
-                        }
-                        else
-                        {
-                            float spec = Mathf.Exp(-(((x + 1.0f) * (x + 1.0f) + (y + 1.0f) * (y + 1.0f)) / 1.4f));
-                            float v = 135f - dh * 18f + spec * 110f;
-                            hr = v; hg = v + 3f; hb = v + 7f;
-                        }
-
-                        float inv = 1f - ha;
-                        float outA = ha + a * inv;
-                        r = (hr * ha + r * a * inv) / Mathf.Max(0.001f, outA);
-                        g = (hg * ha + g * a * inv) / Mathf.Max(0.001f, outA);
-                        b = (hb * ha + b * a * inv) / Mathf.Max(0.001f, outA);
-                        a = outA;
-                    }
-
-                    px[row + pxX] = new Color32(ClampByte(r), ClampByte(g), ClampByte(b), ClampByte(a * 255f));
-                }
+                float dx=(x+.5f)/Scale-14, dy=(y+.5f)/Scale-10;
+                float r=Mathf.Sqrt(dx*dx+dy*dy);
+                float barrel=SdRoundRect(dx,dy,0,7,2.5f,7,1);
+                Color c=Color.Lerp(new Color(.06f,.15f,.22f),new Color(.47f,.74f,.85f),
+                    Mathf.Clamp01(1.15f-Mathf.Abs(r-6.7f)));
+                if (r<2.8f || (dy>9 && barrel<0)) c=new Color(.38f,.89f,.96f);
+                c.a=Mathf.Clamp01(.5f-Mathf.Min(r-7.1f,barrel)*3);
+                pixels[(h-1-y)*w+x]=c;
             }
-
-            var tex = new Texture2D(w, h, TextureFormat.RGBA32, false)
-            {
-                name = "PinView_Launcher",
-                wrapMode = TextureWrapMode.Clamp,
-                filterMode = FilterMode.Bilinear
-            };
-            tex.SetPixels32(px);
-            tex.Apply(false, true);
-            return tex;
+            return BakeTexture(w,h,pixels);
         }
 
-        internal static Texture2D BuildMarbleTex(int size, int team)
+        internal static Texture2D BuildMarbleTex(int size, int team, bool onBoard = false)
         {
             // Normalized coords where marble physical radius sits at r = 34/48 ≈ 0.708 (room for drop shadow & caustic halo).
             var px = new Color32[size * size];
@@ -2054,8 +1044,21 @@ namespace Tide
                         mg = Mathf.Lerp(mg, 1f, spec);
                         mb = Mathf.Lerp(mb, 1f, spec);
 
-                        // Crisp dark outer glass perimeter hairline.
-                        if (nr > 0.94f)
+                        // Keep the board values on a saturated glass centre. A thin
+                        // upper crescent catches the light above the text.
+                        if (onBoard)
+                        {
+                            float lens = .16f + .76f * fresnel;
+                            Color glass = Color.Lerp(deep, main, lens);
+                            float crescent = Mathf.Exp(-Mathf.Pow((nr-.86f)/.075f,2f))
+                                * Mathf.Clamp01(-ny-.32f*nx);
+                            float edge = Mathf.Exp(-Mathf.Pow((nr-.965f)/.065f,2f));
+                            float shine = .65f*crescent + .50f*edge + .76f*dotSpec;
+                            glass = Color.Lerp(glass, bright, Mathf.Clamp01(caustic * .5f + .34f*edge));
+                            glass = Color.Lerp(glass, Color.white, Mathf.Clamp01(shine));
+                            mr = glass.r; mg = glass.g; mb = glass.b;
+                        }
+                        else if (nr > 0.94f)
                         {
                             float rimDark = (nr - 0.94f) / 0.06f * 0.55f;
                             mr *= (1f - rimDark);
@@ -2092,96 +1095,20 @@ namespace Tide
 
         private static Texture2D BuildSkillTex(int w, int h, Skill skill)
         {
-            // Silver embossed beveled button plaque: 3x of 52x28 artboard units.
-            var px = new Color32[w * h];
-            float cx = BeltButtonW * 0.5f;
-            float cy = BeltButtonH * 0.5f;
-
-            for (int py = 0; py < h; py++)
+            var px = new Color32[w*h];
+            for (int y=0;y<h;y++)
+            for (int x=0;x<w;x++)
             {
-                int row = (h - 1 - py) * w;
-                float y = (py + 0.5f) / Scale;
-                float dy = y - cy;
-                for (int pxX = 0; pxX < w; pxX++)
-                {
-                    float x = (pxX + 0.5f) / Scale;
-                    float dx = x - cx;
-
-                    float sd = SdRoundRect(x, y, cx, cy, 24.4f, 12.6f, 3.2f);
-                    if (sd > 1.2f)
-                    {
-                        px[row + pxX] = new Color32(0, 0, 0, 0);
-                        continue;
-                    }
-
-                    if (sd > 0.25f)
-                    {
-                        float sa = Mathf.Clamp01(1f - (sd - 0.25f) / 0.95f) * 0.65f;
-                        px[row + pxX] = new Color32(10, 14, 18, ClampByte(sa * 255f));
-                        continue;
-                    }
-
-                    // Brushed silver-platinum embossed gradient.
-                    float vNorm = y / BeltButtonH;
-                    uint hv = (uint)((py * 2654435761u) ^ (pxX * 374761393u));
-                    float grain = (((py * 1103515245 + 12345) >> 16) & 255) / 255f - 0.5f;
-                    float fine = ((hv & 255) / 255f - 0.5f) * 2.2f;
-                    float baseV = Mathf.Lerp(218f, 152f, vNorm) + grain * 6.5f + fine;
-
-                    // Embossed top-left bright bevel, bottom-right darker chamfer.
-                    if (sd > -1.35f)
-                    {
-                        float bt = (sd + 1.35f) / 1.35f;
-                        if (dy < 0f && dx < 22f) baseV += bt * 34f;
-                        else if (dy > 0f) baseV -= bt * 58f;
-                        if (Mathf.Abs(dx) > 22.8f) baseV -= bt * 34f;
-                    }
-
-                    // Subtle stamped inner groove inset frame matching reference button aesthetic.
-                    float sdIn = SdRoundRect(x, y, cx, cy, 21.8f, 10.1f, 2.2f);
-                    if (Mathf.Abs(sdIn) < 0.65f)
-                    {
-                        float gFade = 1f - Mathf.Abs(sdIn) / 0.65f;
-                        baseV -= gFade * 36f;
-                    }
-
-                    float r = baseV, g = baseV + 2f, b = baseV + 5f;
-
-                    // Crisp dark geometric icon etched/stamped in center (zero emoji, zero letters).
-                    float iconA = EvalSkillIconAlpha(skill, dx, dy);
-                    if (iconA > 0f)
-                    {
-                        r = Mathf.Lerp(r, 26f, iconA);
-                        g = Mathf.Lerp(g, 31f, iconA);
-                        b = Mathf.Lerp(b, 38f, iconA);
-                    }
-                    else
-                    {
-                        // Tiny bottom-right embossed catchlight along icon contour.
-                        float iconSh = EvalSkillIconAlpha(skill, dx - 0.45f, dy - 0.55f);
-                        if (iconSh > 0f)
-                        {
-                            float hi = iconSh * 0.42f;
-                            r = Mathf.Lerp(r, 246f, hi);
-                            g = Mathf.Lerp(g, 249f, hi);
-                            b = Mathf.Lerp(b, 253f, hi);
-                        }
-                    }
-
-                    float alpha = Mathf.Clamp01(0.5f - sd * 2.2f);
-                    px[row + pxX] = new Color32(ClampByte(r), ClampByte(g), ClampByte(b), ClampByte(alpha * 255f));
-                }
+                float dx=(x+.5f)/Scale-BeltButtonW*.5f, dy=(y+.5f)/Scale-BeltButtonH*.5f;
+                float sd=SdRoundRect(dx,dy,0,0,25,18.5f,2);
+                Color c=Color.Lerp(new Color(.057f,.121f,.176f),new Color(.031f,.072f,.109f),.5f+dy/BeltButtonH);
+                c=Color.Lerp(c,new Color(.17f,.30f,.39f),Mathf.Clamp01(sd+1));
+                float icon=EvalSkillIconAlpha(skill,dx*1.37f,(dy-6.4f)*1.37f);
+                c=Color.Lerp(c,new Color(.53f,.82f,.93f),icon);
+                c.a=Mathf.Clamp01(.5f-sd*Scale);
+                px[(h-y-1)*w+x]=c;
             }
-
-            var tex = new Texture2D(w, h, TextureFormat.RGBA32, false)
-            {
-                name = "PinView_Skill_" + skill,
-                wrapMode = TextureWrapMode.Clamp,
-                filterMode = FilterMode.Bilinear
-            };
-            tex.SetPixels32(px);
-            tex.Apply(false, true);
-            return tex;
+            return BakeTexture(w,h,px);
         }
 
         private static float EvalSkillIconAlpha(Skill skill, float dx, float dy)
@@ -2242,7 +1169,7 @@ namespace Tide
                         }
                         else
                         {
-                            d = dy - 7.8f;
+                            d = Mathf.Max(ax - 2.02f, dy - 7.8f);
                         }
 
                         // Thin bright horizontal crimp grooves on bullet casing.
@@ -2418,9 +1345,10 @@ namespace Tide
                 for (int pxX = 0; pxX < w; pxX++)
                 {
                     float u = (pxX + 0.5f) / w; // 0 tail .. 1 head
-                    float halfW = 0.08f + 0.92f * u;
-                    float prof = ny < halfW ? (1f - ny / halfW) : 0f;
-                    float a = prof * prof * Mathf.Pow(u, 1.35f);
+                    float halfW = .12f + .88f * Mathf.Sqrt(u);
+                    float radial = Mathf.Clamp01(ny / halfW);
+                    float prof = 1f - Mathf.SmoothStep(0f, 1f, radial);
+                    float a = prof * Mathf.SmoothStep(0f, 1f, u);
                     px[row + pxX] = new Color32(255, 255, 255, ClampByte(a * 255f));
                 }
             }
@@ -2500,13 +1428,12 @@ namespace Tide
 
         private static PipePath[] BuildPipePaths()
         {
-            var arr = new PipePath[6];
-            arr[0] = MakePipePath(43f, 269f, 277.5f, true);
-            arr[1] = MakePipePath(87.5f, 277f, 285.5f, true);
-            arr[2] = MakePipePath(133f, 285f, 293.5f, true);
-            arr[3] = MakePipePath(239f, 285f, 293.5f, false);
-            arr[4] = MakePipePath(284.5f, 277f, 285.5f, false);
-            arr[5] = MakePipePath(329f, 269f, 277.5f, false);
+            var arr = new PipePath[PinTable.Slots.Length];
+            for (int i = 0; i < arr.Length; ++i)
+            {
+                Vector2 center = PinTable.Slots[i].mouth;
+                arr[i] = MakePipePath(center.x, center.y + 12, center.y + 20.5f, center.x < BoardW*.5f);
+            }
             return arr;
         }
 
@@ -2518,7 +1445,7 @@ namespace Tide
             float bendY = horizY - elbowR;
             float arcCx = startX + dir * elbowR;
             float arcCy = bendY;
-            float railX = left ? 12.2f : 359.8f; // centerline of recessed dark channel inside outer chrome frame
+            float railX = left ? 12.2f : 359.8f; // centerline of return channel
             const float TopY = 12.2f;
             const float CornerR = 10.8f;
             float topArcCx = left ? (railX + CornerR) : (railX - CornerR);
@@ -2572,39 +1499,26 @@ namespace Tide
         // Helpers: Label Formatting, Pools, SDF Math
         // =====================================================================
 
-        private void PreseedLabels()
-        {
-            double v = 16.0;
-            for (int i = 0; i <= 25; i++)
-            {
-                long key = (long)Math.Round(v);
-                _labelCache[key] = FormatCompactUncached(v);
-                v *= 2.0;
-            }
-        }
-
         private string FormatCompact(double value)
         {
             if (double.IsNaN(value) || double.IsInfinity(value) || value < 0.0) return "0";
-            long key = (long)Math.Round(value);
-            if (_labelCache.TryGetValue(key, out string cached)) return cached;
+            if (_labelCache.TryGetValue(value, out string cached)) return cached;
             string s = FormatCompactUncached(value);
-            if (_labelCache.Count < 512) _labelCache[key] = s;
+            if (_labelCache.Count < 512) _labelCache[value] = s;
             return s;
         }
 
         private static string FormatCompactUncached(double value)
         {
-            if (value < 1000.0) return Math.Round(value).ToString("0");
-            if (value < 1000000.0)
+            double scaled = value;
+            int unit = 0;
+            while (scaled >= 999.5)
             {
-                double k = value / 1000.0;
-                return k < 10.0 ? k.ToString("0.0") + "k" : Math.Round(k).ToString("0") + "k";
+                if (++unit == Units.Length)
+                    return value.ToString("0.#e0", CultureInfo.InvariantCulture);
+                scaled /= 1000;
             }
-            double m = value / 1000000.0;
-            if (m < 10.0) return m.ToString("0.00") + "M";
-            if (m < 100.0) return m.ToString("0.0") + "M";
-            return Math.Round(m).ToString("0") + "M";
+            return scaled.ToString(scaled < 10 ? "0.#" : "0", CultureInfo.InvariantCulture) + Units[unit];
         }
 
         private void SpawnSpark(Vector2 p, Vector2 v, float life, float size, float drag, Color col)
