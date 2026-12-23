@@ -48,7 +48,7 @@ namespace Tide
         private const int BtnHide = 6;
         private const int BtnFullscreen = 7;
         private const int BtnMute = 8;
-        private const int BtnQuit = 9;
+        private const int BtnMenu = 9;
         private const int BtnCount = 10;
 
         private static readonly float[] Speeds = { 0.5f, 1f, 2f, 4f };
@@ -151,20 +151,29 @@ namespace Tide
             }
 
             _sound = new TideSound();
-            _muted = _sound.Muted;
-
-            StartSession(seed, seekSeconds);
+            SetupFrontEnd();
+            var args = Environment.GetCommandLineArgs();
+            bool direct = Array.Exists(args, s => s.Equals("-seed", StringComparison.OrdinalIgnoreCase)
+                || s.Equals("-seek", StringComparison.OrdinalIgnoreCase) || s.Equals("-speed", StringComparison.OrdinalIgnoreCase)
+                || s == "-hideHud" || s == "-probe" || s == "-spectate");
+            if (direct) StartSession(seed, seekSeconds);
+            else OpenPage(Page.Title);
         }
 
         private void Update()
         {
-            if (_battle == null)
-            {
-                return;
-            }
+            if (UpdateFrontEnd() || _battle == null) return;
 
             HandleHotkeys();
+            if (_page != Page.Match) return;
+            if (_showingResults)
+            {
+                UpdateReport();
+                return;
+            }
             HandlePointer();
+            if (_page != Page.Match) return;
+            UpdateAim(_pointer, Input.GetMouseButtonDown(0), Input.GetMouseButtonDown(1));
 
             float rawDt = Time.unscaledDeltaTime;
             if (rawDt < 0f || float.IsNaN(rawDt) || float.IsInfinity(rawDt))
@@ -183,17 +192,6 @@ namespace Tide
                 {
                     _controlsTimer = 0f;
                 }
-            }
-
-            if (_showingResults)
-            {
-                if (!_paused) _resultsElapsed += rawDt;
-                return;
-            }
-
-            if (_paused)
-            {
-                return;
             }
 
             _simAcc += rawDt * _speed;
@@ -241,7 +239,7 @@ namespace Tide
         private void OnGUI()
         {
             Event ev = Event.current;
-            if (ev == null || ev.type != EventType.Repaint || _battle == null)
+            if (ev == null || ev.type != EventType.Repaint)
             {
                 return;
             }
@@ -251,28 +249,30 @@ namespace Tide
 
             try
             {
-                // Full-screen black letterbox background.
                 GUI.matrix = Matrix4x4.identity;
-                GUI.color = Color.black;
-                GUI.DrawTexture(new Rect(0f, 0f, Screen.width, Screen.height), _pixelTex);
-
                 ComputeViewport(out float scale, out float offX, out float offY);
+                DrawBackdrop(offX, offY);
                 GUI.matrix = Matrix4x4.TRS(new Vector3(offX, offY, 0f), Quaternion.identity, new Vector3(scale, scale, 1f));
                 GUI.color = Color.white;
-
-                _arena.Draw(_battle, _fluid != null ? _fluid.Image : null);
-                _pinView.Draw(_table, _battle.time);
-
-                bool controlsVisible = _hudVisible && (_controlsTimer > 0f || _paused);
-                if (_showingResults && _results != null)
+                if (_battle != null && _page != Page.Launch)
                 {
-                    _results.Draw(_battle, _resultsElapsed, controlsVisible);
+                    if (!_showingResults || _resultsElapsed < .6f)
+                    {
+                        _arena.Draw(_battle, _fluid != null ? _fluid.Image : null);
+                        _pinView.Draw(_table, _battle.time);
+                    }
+                    if (_showingResults)
+                    {
+                        _results.Draw(_battle, _resultsElapsed);
+                        if (_page == Page.Match && _hudVisible) DrawReportActions();
+                    }
+                    else if (_page == Page.Match)
+                    {
+                        DrawAim();
+                        if (_hudVisible && _controlsTimer > 0f) DrawControlsStrip();
+                    }
                 }
-
-                if (controlsVisible)
-                {
-                    DrawControlsStrip();
-                }
+                DrawFrontEnd(scale, offX, offY);
                 PlayCheck.draws++;
             }
             finally
@@ -285,6 +285,7 @@ namespace Tide
         private void OnDestroy()
         {
             DisposeSession();
+            DisposeFrontEnd();
 
             if (_sound != null)
             {
@@ -307,6 +308,11 @@ namespace Tide
         private void StartSession(int seed, float seekSeconds)
         {
             DetachBattle();
+            OpenPage(Page.Match);
+            _hoverBtn = -1;
+            _hasLastMouse = false;
+            _controlsTimer = 0;
+            _focusTarget = -1;
 
             _seed = seed > 0 ? seed : GeneratePositiveSeed();
             Debug.Log($"Tide seed={_seed} speed={_speed} seek={seekSeconds}");
@@ -323,7 +329,7 @@ namespace Tide
             _cachedSeed = int.MinValue;
 
             _table = new PinTable(_seed);
-            _battle = new Battle(_seed);
+            _battle = new Battle(_seed) { commander = _player };
             // Keep the baked textures and GPU buffers, clear only the previous round's state.
             if (_fluid == null) _fluid = new StarFluid(1024);
             else _fluid.Reset();
@@ -578,9 +584,10 @@ namespace Tide
 
         private void HandleHotkeys()
         {
-            if (Input.GetKeyDown(KeyCode.Space))
+            if (Input.GetKeyDown(KeyCode.Space) || Input.GetKeyDown(KeyCode.Escape))
             {
                 TogglePause();
+                return;
             }
             if (Input.GetKeyDown(KeyCode.Minus) || Input.GetKeyDown(KeyCode.KeypadMinus))
             {
@@ -618,18 +625,6 @@ namespace Tide
             {
                 ToggleHud();
             }
-            if (Input.GetKeyDown(KeyCode.F11))
-            {
-                ToggleFullscreen();
-            }
-            if (Input.GetKeyDown(KeyCode.M))
-            {
-                ToggleMute();
-            }
-            if (Input.GetKeyDown(KeyCode.Escape))
-            {
-                Application.Quit();
-            }
         }
 
         private void HandlePointer()
@@ -645,7 +640,7 @@ namespace Tide
             else if ((screenPos - _lastMouseScreen).sqrMagnitude > 1f)
             {
                 _lastMouseScreen = screenPos;
-                if (_hudVisible)
+                if (_hudVisible && (_player < 0 || _showingResults || screenPos.y > Screen.height * 0.85f))
                 {
                     _controlsTimer = ControlsShowSeconds;
                 }
@@ -669,6 +664,7 @@ namespace Tide
                 if (_btnRects[i].Contains(logical))
                 {
                     _hoverBtn = i;
+                    _controlsTimer = ControlsShowSeconds;
                     break;
                 }
             }
@@ -715,19 +711,16 @@ namespace Tide
                 case BtnMute:
                     ToggleMute();
                     break;
-                case BtnQuit:
-                    Application.Quit();
+                case BtnMenu:
+                    TogglePause();
                     break;
             }
         }
 
         private void TogglePause()
         {
-            _paused = !_paused;
-            if (!_paused && _hudVisible)
-            {
-                _controlsTimer = ControlsShowSeconds;
-            }
+            OpenPage(_paused ? Page.Match : Page.Pause);
+            _controlsTimer = 0;
         }
 
         private void ChangeSpeed(int delta)
@@ -773,13 +766,14 @@ namespace Tide
 
         private void ToggleFullscreen()
         {
-            Screen.fullScreen = !Screen.fullScreen;
+            SetDisplay(!Screen.fullScreen, true);
         }
 
         private void ToggleMute()
         {
             _controlsTimer = ControlsShowSeconds;
             _muted = !_muted;
+            SaveOption("Muted", _muted ? 1 : 0);
             if (_sound != null)
             {
                 _sound.Muted = _muted;
@@ -793,7 +787,7 @@ namespace Tide
             float alpha = _paused ? 1f : Mathf.Clamp01(_controlsTimer / 0.35f);
 
             // Dark translucent glass pill with crisp 9-sliced edge highlight.
-            GUI.color = new Color(0.04f, 0.06f, 0.10f, 0.80f * alpha);
+            GUI.color = new Color(0.02f, 0.05f, 0.10f, 0.95f * alpha);
             _stripBgStyle.Draw(_stripRect, false, false, false, false);
 
             GUI.color = new Color(0.68f, 0.80f, 0.94f, 0.24f * alpha);
@@ -835,7 +829,7 @@ namespace Tide
             DrawButton(BtnHide, "隐藏", alpha, false);
             DrawButton(BtnFullscreen, Screen.fullScreen ? "窗口" : "全屏", alpha, false);
             DrawButton(BtnMute, _muted ? "静音" : "声音", alpha, _muted);
-            DrawButton(BtnQuit, "退出", alpha, false);
+            DrawButton(BtnMenu, "菜单", alpha, false);
         }
 
         private void DrawButton(int idx, string text, float alpha, bool highlighted)
@@ -849,7 +843,7 @@ namespace Tide
             }
             else if (hovered)
             {
-                GUI.color = new Color(0.65f, 0.82f, 1.00f, 0.28f * alpha);
+                GUI.color = Fade(Gold, .95f * alpha);
             }
             else
             {
@@ -858,7 +852,7 @@ namespace Tide
             _btnBgStyle.Draw(r, false, false, false, false);
 
             _tmpContent.text = text;
-            GUI.color = highlighted || hovered
+            GUI.color = hovered && !highlighted ? Fade(Ink,alpha) : highlighted
                 ? new Color(1f, 1f, 1f, 0.98f * alpha)
                 : new Color(0.86f, 0.91f, 0.97f, 0.90f * alpha);
             GUI.Label(r, _tmpContent, _btnStyle);
@@ -896,7 +890,7 @@ namespace Tide
             _btnRects[BtnHide] = new Rect(x, y, 50f, h); x += 50f + 4f;
             _btnRects[BtnFullscreen] = new Rect(x, y, 50f, h); x += 50f + 4f;
             _btnRects[BtnMute] = new Rect(x, y, 50f, h); x += 50f + 4f;
-            _btnRects[BtnQuit] = new Rect(x, y, 50f, h);
+            _btnRects[BtnMenu] = new Rect(x, y, 50f, h);
         }
 
         private void BuildUiResources()

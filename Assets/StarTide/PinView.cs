@@ -1953,7 +1953,7 @@ namespace Tide
             return tex;
         }
 
-        private static Texture2D BuildMarbleTex(int size, int team)
+        internal static Texture2D BuildMarbleTex(int size, int team)
         {
             // Normalized coords where marble physical radius sits at r = 34/48 ≈ 0.708 (room for drop shadow & caustic halo).
             var px = new Color32[size * size];

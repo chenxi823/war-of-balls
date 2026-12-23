@@ -77,6 +77,9 @@ namespace Tide
         public readonly List<Flash> flashes = new List<Flash>(24);
         public float time;
         public int winner = -1;
+        // Spectators leave this unset, preserving the seeded simulation.
+        internal int commander = -1;
+        internal Vector2? aimPoint;
         public float winnerAt { get; private set; }
         public Action<int> Killed, Bonus;
         public Action<int, Vector2, Vector2, float, float> Ink;
@@ -138,7 +141,9 @@ namespace Tide
                 return;
             }
             int tgt = PickEnemy(team);
-            Vector2 aim = tgt >= 0 ? Norm(bases[tgt].p - b.p, b.dir) : b.dir;
+            Vector2 aim = team == commander && aimPoint.HasValue && !ghost
+                ? Norm(aimPoint.Value - b.p, b.dir)
+                : tgt >= 0 ? Norm(bases[tgt].p - b.p, b.dir) : b.dir;
             if (skill == Skill.Orb)
             {
                 Vector2 d = Rot(aim, (Randf() - 0.5f) * 0.24f);
@@ -193,7 +198,9 @@ namespace Tide
                 b.hit = Mathf.Max(0f, b.hit - dt * 2.8f);
                 if (!b.alive) continue;
                 float ang = BaseAng[t] + 0.80f * Mathf.Sin(time * _sweepSpeed[t] + _sweepPhase[t]);
-                b.dir = new Vector2(Mathf.Cos(ang), Mathf.Sin(ang));
+                b.dir = t == commander && aimPoint.HasValue
+                    ? Norm(aimPoint.Value - b.p, b.dir)
+                    : new Vector2(Mathf.Cos(ang), Mathf.Sin(ang));
                 if (winner == -1 || _postWin > 0f)
                 {
                     double spend = b.ammo * 0.03 * dt;

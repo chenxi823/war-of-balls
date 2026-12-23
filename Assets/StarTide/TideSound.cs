@@ -25,6 +25,7 @@ namespace Tide
         private readonly float[] _skillLastTime = new float[5];
         private float _killLastTime = -10f;
         private bool _muted;
+        private float _effectsGain = 1f;
         private bool _disposed;
         private uint _rng = 0x73F1A92Du;
 
@@ -89,6 +90,19 @@ namespace Tide
 
             for (int i = 0; i < _impactLastTime.Length; i++) _impactLastTime[i] = -10f;
             for (int i = 0; i < _skillLastTime.Length; i++) _skillLastTime[i] = -10f;
+        }
+
+        internal void Levels(int music, int effects)
+        {
+            _bgm.volume = 0.014f * music;
+            _effectsGain = effects * 0.1f;
+            if (effects == 0) foreach (var source in _pool) source.Stop();
+        }
+
+        internal void MenuSound(bool confirm)
+        {
+            if (_muted || _disposed) return;
+            PlayOne(_impactClips[confirm ? 2 : 0], confirm ? 0.13f : 0.06f, confirm ? 1.15f : 1.6f, 0);
         }
 
         public void Impact(int team, Vector2 p, int kind)
@@ -192,7 +206,7 @@ namespace Tide
                 _poolCursor = (_poolCursor + 1) % _pool.Length;
             }
             src.clip = clip;
-            src.volume = volume;
+            src.volume = volume * _effectsGain;
             src.pitch = pitch;
             src.panStereo = pan;
             src.mute = _muted;

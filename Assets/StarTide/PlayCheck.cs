@@ -61,6 +61,8 @@ namespace Tide
             }
             bool probe = Array.IndexOf(Environment.GetCommandLineArgs(), "-probe") >= 0;
             if (probe) StartCoroutine(TideGame.ControlProbe());
+            bool menus = Array.IndexOf(Environment.GetCommandLineArgs(), "-menuProbe") >= 0;
+            if (menus) StartCoroutine(TideGame.MenuProbe());
             var end = new WaitForEndOfFrame();
             int n = 0, frames = 0, slow = 0, samples = 0, lastDraws = 0;
             double start = Time.realtimeSinceStartupAsDouble, last = start, sample = start;
@@ -98,11 +100,11 @@ namespace Tide
                         File.WriteAllBytes(Path.Combine(dir, prefix + shots[n++] + ".png"), shot.EncodeToPNG());
                     }
                     finally { Destroy(shot); }
-                    Debug.Log($"QA shot at {elapsed:F1} drawn={Time.renderedFrameCount} repaints={draws}");
+                    Debug.Log($"QA shot at {elapsed:F1} drawn={Time.renderedFrameCount} repaints={draws} {Screen.width}x{Screen.height} {Screen.fullScreenMode}");
                 }
                 if (elapsed < duration) continue;
                 if (n != shots.Length) Fail("Missing screenshots");
-                if (probe && !controlsComplete) Fail("Control probe did not finish");
+                if ((probe || menus) && !controlsComplete) Fail("Control probe did not finish");
                 Application.Quit(failed ? 1 : 0);
                 yield break;
             }
@@ -128,8 +130,52 @@ namespace Tide
                 }
             }
             if (lit == 0) PlayCheck.Fail("Blank frame");
-            if (!_instance._showingResults && white * 3 > slate)
+            if (_instance._page == Page.Match && !_instance._showingResults && white * 3 > slate)
                 PlayCheck.Fail($"Pin field washed out ({white}/{slate} white samples)");
+        }
+
+        internal static IEnumerator MenuProbe()
+        {
+            var g = _instance;
+            var wait = new WaitForSecondsRealtime(2);
+            void Pick(int row) { g.SelectRow(row); g.ConfirmRow(); }
+            yield return wait;
+            if (g._battle != null || g._page != Page.Title || !Screen.fullScreen ||
+                Screen.width != Screen.mainWindowDisplayInfo.width || Screen.height != Screen.mainWindowDisplayInfo.height)
+                PlayCheck.Fail("Expected native full-screen title before any battle");
+            Pick(3);
+            g.AdjustSetting(0, 1);
+            yield return wait;
+            if (Screen.fullScreen || g._page != Page.Settings) PlayCheck.Fail("Windowed settings");
+            g.ToggleFullscreen();
+            g.GoBack();
+            Pick(2);
+            yield return wait;
+            if (!Screen.fullScreen || g._page != Page.Guide) PlayCheck.Fail("Fullscreen guide");
+            g.GoBack();
+            Pick(0);
+            yield return wait;
+            Pick(2);
+            yield return wait;
+            if (g._page != Page.Match || g._battle?.commander != 2) PlayCheck.Fail("Team start");
+            g.UpdateAim(new Vector2(435,62),true,false);
+            yield return new WaitForSecondsRealtime(.25f);
+            if (g._focusTarget != 0 || g._battle.bases[2].dir.y > -.99f) PlayCheck.Fail("Focus fire");
+            g.UpdateAim(Vector2.zero,false,true);
+            if (g._focusTarget != -1 || g._battle.aimPoint.HasValue) PlayCheck.Fail("Release focus");
+            g.TogglePause();
+            float before = g._battle.time;
+            yield return wait;
+            if (!g._paused || g._battle.time != before) PlayCheck.Fail("Pause menu");
+            Pick(3);
+            yield return wait;
+            Pick(0);
+            if (g._page != Page.Title || g._battle != null) PlayCheck.Fail("Home");
+            Pick(1);
+            yield return wait;
+            if (g._battle?.commander != -1 || g._paused) PlayCheck.Fail("Spectator start");
+            PlayCheck.controlsComplete = true;
+            Debug.Log("QA menus complete");
         }
 
         internal static IEnumerator ControlProbe()

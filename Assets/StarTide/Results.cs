@@ -7,7 +7,7 @@ namespace Tide
     {
         private const float ArtW = 852f;
         private const float ArtH = 480f;
-        private const float PageDuration = 8f;
+        internal const float PageDuration = 8f;
         private const float FadeInDuration = 0.55f;
 
         // Team order: red, green, blue, yellow (matches battle.bases[0..3]).
@@ -129,7 +129,7 @@ namespace Tide
 
         internal void Reset() => _cachedBattle = null;
 
-        public void Draw(Battle battle, float elapsed, bool controlsVisible = false)
+        public void Draw(Battle battle, float elapsed)
         {
             if (_disposed || battle == null || battle.bases == null || battle.bases.Length < 4) return;
 
@@ -164,8 +164,6 @@ namespace Tide
                     DrawFirepowerPage(savedMatrix, alpha);
                 }
 
-                // Subtle rotating page indicator dots & R/N replay hint.
-                if (!controlsVisible) DrawFooter(savedMatrix, page, introAlpha);
             }
             finally
             {
@@ -468,22 +466,6 @@ namespace Tide
                 DrawText(baseM, cx, 391f, ColW, 16f, _strBonus[t], 9.8f, WithAlpha(TextPrimary, alpha), _styleCenter, false);
                 DrawText(baseM, cx, 414f, ColW, 16f, _strLandShare[t], 9.8f, WithAlpha(light, alpha), _styleCenter, false);
             }
-        }
-
-        private void DrawFooter(Matrix4x4 baseM, int page, float alpha)
-        {
-            // Minimal 3-dot page indicator.
-            float cx = ArtW * 0.5f;
-            for (int p = 0; p < 3; p++)
-            {
-                bool active = (p == page);
-                float dx = cx + (p - 1) * 14f;
-                float w = active ? 10f : 4f;
-                GUI.color = active ? new Color(1f, 1f, 1f, 0.78f * alpha) : new Color(1f, 1f, 1f, 0.24f * alpha);
-                GUI.DrawTexture(new Rect(dx - w * 0.5f, 439f, w, 3f), _whiteTex);
-            }
-
-            DrawText(baseM, cx, 456f, 360f, 18f, "按 R 重开本局  ·  按 N 开启新局", 9.6f, WithAlpha(TextDim, alpha), _styleCenter, false);
         }
 
         // =====================================================================
