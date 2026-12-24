@@ -11,6 +11,8 @@ float4 _Guards[4], _Targets[4];
 StructuredBuffer<uint> _Cells;
 Texture2D<float4> _Coverage;
 SamplerState sampler_Coverage;
+Texture2D<float4> _Sky;
+SamplerState sampler_Sky;
 Texture2D<float4> _Zones, _Sites, _Original;
 SamplerState sampler_Zones;
 RWTexture2D<float4> _Output;
@@ -170,6 +172,45 @@ float2 EdgeSample(int2 tile, float2 pos)
     return s.w > 0 ? float2(length(pos-s.xy*4),s.z) : float2(300,0);
 }
 
+// The panorama continues behind both playfields. Its horizon and the
+// accretion disc stay registered to the board, even during a display change.
+float3 Sky(float2 pos, float3 tint, float rim)
+{
+    float t = _Tick / 60.0;
+    float2 p = pos - _Size*.5;
+    float2 uv = float2(.735,.516) + p * float2(.529,-.94) / _Size;
+    float3 sky = _Sky.SampleLevel(sampler_Sky, uv, 0).rgb;
+    float luma = dot(sky, float3(.24,.62,.14));
+    float owned = max(tint.r,max(tint.g,tint.b));
+    sky = lerp(sky * float3(.78,.81,.96), sky*.42 + luma*tint*.61, owned);
+
+    // Small currents in the tilted accretion disc, lit from one side.
+    float2 lane = float2(dot(p,float2(.97,-.243)), dot(p,float2(.243,.97)));
+    float2 plane = lane * float2(1,5.8);
+    float r = length(plane);
+    float a = atan2(plane.y,plane.x);
+    float path = a * 3 - t * 1.2 + .032*r;
+    float waves = .5 + .5*sin(path + .84*sin(2*path + 1.9*r));
+    float stream = (1-smoothstep(120,505,r))*smoothstep(35,100,r)*waves;
+    float3 gold = float3(1,.7,.34), blue = float3(.28,.65,1);
+    float3 ice = lerp(blue, gold, 1-smoothstep(-155,35,lane.x));
+    float3 accent = lerp(ice,tint,.55*owned);
+    sky *= .91 + .18*stream;
+    sky += accent * stream * (.056 + .22*luma);
+    float dist = length(p);
+    float flare = exp(-.034*abs(dist-102)) * (.5+.5*cos(atan2(p.y,p.x)*3 - t*1.15));
+    sky += accent * (.10*flare);
+    // Engraved orbital paths and sparse astrolabe marks replace the flat grid.
+    float tracks = min(abs(dist-213), abs(dist-389));
+    float marks = abs(frac(atan2(p.y,p.x)*(120/6.2831853)+.5)-.5);
+    float ring = (1-smoothstep(.18,1.36,tracks))*.038;
+    ring += (1-smoothstep(.024,.078,marks))*(1-smoothstep(1,5,tracks))*.083;
+    sky += (.57 + .43*accent) * ring;
+    // Reserve white for live projectiles. Keep the bright sky behind the ink.
+    float focus = 1-smoothstep(118,235,dist);
+    return sky * (.92 - .44*owned - .21*rim + .26*focus) / (1 + .91*luma);
+}
+
 float3 Territory(float2 pos, out uint team, out float3 tint, out float rim)
 {
     // The displacement is fixed in world space, not screen-space shimmer.
@@ -188,18 +229,27 @@ float3 Territory(float2 pos, out uint team, out float3 tint, out float rim)
     float strength = measure.y;
     float2 broad = Noise(pos*.014);
     float depth = d / (.94+.38*broad.x);
-    float light = .32*exp(-depth*.037)
-                + .14*(1-smoothstep(7,15,depth))
-                + .13*(1-smoothstep(19,29,depth))
-                + .072*(1-smoothstep(39,48,depth))
-                + .038*(1-smoothstep(68,80,depth));
-    rim = (1-smoothstep(.7,5,depth))*strength;
-    float3 bg = float3(.014,.038,.068);
-    if (team == 0) return bg + Pigment(amount)*.21;
-    // The interior keeps a dark jewel tint even after the last trail dies.
-    float3 base = tint * (.104 + .011*broad.y) + float3(.016,.016,.022);
-    float3 edge = tint * (light*strength + .22*rim);
-    edge += (tint*.5+.5) * (.34*rim + .089*strength*exp(-d*.079));
+    float time = _Tick/60.0;
+    float current = sin(pos.x*.021 + pos.y*.028 + 4*broad.y - time*1.31);
+    float light = .38*exp(-depth*.044) + .17*exp(-depth*.015);
+    float filigree = .5+.5*sin(depth*.46 + 2.4*broad.x + 1.18*current - time*1.9);
+    light += (.054 + .11*filigree*filigree)*exp(-depth*.042);
+    rim = (1-smoothstep(.35,3.7,depth))*strength;
+    float3 bg = float3(.005,.009,.026);
+    if (team == 0) return bg + Pigment(amount)*.35;
+    // Strand detail is concentrated in the first few dozen cells of the
+    // front. Deep territory remains dark enough for the collectible lights.
+    float glow = exp(-depth*.021);
+    float filament = abs(sin(depth*.109 + 2.1*broad.y + .78*current));
+    float veins = pow(1-filament,5)*glow;
+    float horizon = smoothstep(88,104,length(pos-_Size*.5));
+    float3 base = tint * (.103 + .034*broad.y + .009*current) * (.56+.44*horizon) + bg;
+    float3 edge = tint * (light*strength + .24*rim + .15*veins);
+    edge += (tint*.47+.53)*(.77*rim + .09*strength*exp(-d*.066));
+    // Brilliant points periodically light the front. Their motion follows
+    // the territory boundary instead of drifting across neutral space.
+    float sparks = saturate(3.8*Noise(pos*.105 + time*.51).x - .52);
+    edge += (tint+.42)*sparks*sparks * .58 * strength*exp(-depth*.087);
     return base + edge;
 }
 
@@ -269,7 +319,7 @@ float3 Stars(float2 pos, float3 tint, float rim)
     float2 delta = (frac(uv)-.19-.62*Hash22(key+1.94))*47;
     float d2 = dot(delta,delta);
     float pulse = .70+.30*sin(h.y*43+_Tick*(.013+.026*h.x));
-    float power = smoothstep(.44,.99,h.x) * pulse * .84;
+    float power = smoothstep(.62,.99,h.x) * pulse * .66;
     float core = 1.28*exp(-d2*.54) + .14*exp(-d2*.105);
     float3 shine = .36*exp(-d2*.018) * (tint + .17);
     return power * (1+.41*rim) * (core*(.94+tint*.52) + shine);
@@ -298,6 +348,7 @@ void Render(uint3 id : SV_DispatchThreadID)
     float rim;
     uint field;
     float3 col = Territory(pos,field,tint,rim);
+    col += Sky(pos,tint,rim);
     uint cell = _Cells[p.y * _Size + p.x];
     uint owner = cell & 7u, kind = (cell >> 3) & 7u;
     float3 dye = Pigment(Channel(owner));
@@ -315,24 +366,30 @@ void Render(uint3 id : SV_DispatchThreadID)
         ink = max(ink,nearby*.87);
         float t = saturate(age/_TrailSeconds.y);
         float hot = exp(-age*2.1);
-        float opacity = (.67+.14*hot-.24*t)*(1-smoothstep(.6,1,t));
-        col = lerp(col, max(col,dye*(.82+.20*hot)+.072*hot+.08*rim),ink*opacity);
+        float striation = .5+.5*sin(age*13.4 + pos.y*.021 + pos.x*.024);
+        float opacity = (.42+.19*hot-.16*t+.15*striation)*(1-smoothstep(.6,1,t));
+        col = lerp(col, max(col,dye*(.76+.25*hot)+.07*hot+.08*rim),ink*opacity);
     }
     else if (kind == 4u && age < _TrailSeconds.z)
     {
         float fade = 1-smoothstep(.07,_TrailSeconds.z,age);
-        col = lerp(col, dye*(.48+.29*ink) + .055*ink,fade*(.69+.27*ink));
+        // Preserve the nebula below the orb wake. Heat flows down the two
+        // sides of the track rather than filling it with a solid colour.
+        float2 swirl = Noise(pos*.027+age*.43);
+        float strand = sin(28*ink + 3.5*swirl.x + age*5.3 + swirl.y*7);
+        float heat = smoothstep(.66,1,ink);
+        float energy = .12+.38*heat+.14*swirl.y+.12*strand*strand;
+        col += fade*((.058+.78*dye)*energy + (.08+.28*dye)*exp(-age*3.7));
     }
     else if (kind == 3u)
     {
-        col = lerp(col,dye,.32*ink*(1-smoothstep(0,_TrailSeconds.x,age)));
+        float heat = (1-smoothstep(0,_TrailSeconds.x,age))*ink;
+        col = lerp(col,max(col,dye*.83),.64*heat);
+        col += (.13+.33*dye)*heat*exp(-age*3);
     }
     else if (kind == 1u)
         col += dye * (ink*.27*(1-smoothstep(0,.34,age)));
 
-    float2 grid = abs(frac(pos/100+.5)-.5);
-    float ruled = 1-smoothstep(0,.013,min(grid.x,grid.y));
-    col += ruled*(.038+.022*tint);
     // Once the map fills, the simulated lights replace the decorative stars.
     if (!_Collecting) col += Stars(pos,tint,rim) + Glints(pos,tint);
     col = GuardDetail(pos,owner,field,col);

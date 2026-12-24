@@ -48,8 +48,22 @@ namespace Tide
             flight._elapsed = middleTime;
             flight.Step(dt);
             if (Mathf.Abs(moving.radius * 2 - middle) > .001f ||
-                Mathf.Abs(moving.v.y / dt - 250f) > .001f)
+                Mathf.Abs(moving.v.y / dt - 312.5f) > .001f)
                 throw new Exception("In-flight resizing or growth marble gravity failed");
+
+            var heavy = Range(0, billion);
+            var giant = heavy.balls[0];
+            giant.p = new Vector2(55,60);
+            giant.v = Vector2.zero;
+            heavy.Step(dt);
+            if (!giant.IsHeavy || Mathf.Abs(giant.v.y / dt - 390.625f) > .001f)
+                throw new Exception("Oversized marble missed its second gravity boost");
+            giant.radius = Slots[1].Clearance * .5f;
+            if (giant.IsHeavy) throw new Exception("An exact fit must use normal gravity");
+            giant.radius += .001f;
+            if (!giant.IsHeavy) throw new Exception("A marble wider than the clear opening needs the heavy effect");
+            CheckBounce();
+            CheckSkillDelay();
 
             void ThroughSlot(int index, double time, double value)
             {
@@ -98,6 +112,99 @@ namespace Tide
             Debug.Log($"TideChecks: 1M diameters {early:F2}/{middle:F2}/{late:F2}. Airflow, plateau, all six slots and uncapped returns OK");
         }
 
+        private static void CheckBounce()
+        {
+            void Expect(float speed, float expected)
+            {
+                if (Mathf.Abs(speed - expected) > .001f)
+                    throw new Exception($"Growth rebound {speed} != {expected}");
+            }
+            var table = new PinTable(17);
+            var meta = new BallMeta();
+            var m = new Marble { radius = 4, p = new Vector2(24, 60), v = Vector2.left * 200 };
+            table.ResolveWalls(m, ref meta);
+            Expect(m.v.x,75);
+            foreach (float speed in new[] { 20f, 200f })
+            {
+                m.p = table.pins[0] - new Vector2(0,8.9f);
+                m.v = new Vector2(0,speed);
+                table.ResolvePins(m, ref meta);
+                Expect(-m.v.y,speed == 20f ? 27.5f : 78f);
+            }
+            m.p = Slots[0].tip - new Vector2(0,6f);
+            m.v = new Vector2(0,150f);
+            table.ResolveCapsules(m, ref meta);
+            Expect(-m.v.y,100f);
+            m.p = Slots[0].tip + new Vector2(6f,25f);
+            m.v = Vector2.left * 200f;
+            table.ResolveCapsules(m, ref meta);
+            Expect(m.v.x,72f);
+            m.p = new Vector2(74,80);
+            m.v = Vector2.right * 100;
+            var other = new Marble { radius = 4, p = new Vector2(81,80), v = Vector2.left * 100 };
+            table.balls.Add(m);
+            table.balls.Add(other);
+            table.ResolveBallCollisions();
+            Expect(other.v.x-m.v.x,85f);
+        }
+
+        private static void CheckSkillDelay()
+        {
+            const float dt = 1f/120;
+            int[] Run(bool eliminate)
+            {
+                var table = new PinTable(73) { _initialPending = 0 };
+                table._queue.Clear();
+                int[] cast = new int[belt.Length];
+                int step = 0, lands = 0, deaths = 0;
+                table.Landed = flight => ++lands;
+                table.Redeem = (team,skill,amount,point,death) =>
+                {
+                    if (death)
+                    {
+                        if (!eliminate || team != 0 || step != 0 || skill != Skill.Orb ||
+                            amount != 1024 + 1028 + 2*BaseValue || ++deaths != 1)
+                            throw new Exception("Unpaid skills lost or counted twice on elimination");
+                        return;
+                    }
+                    int slot = (int)amount - 1024;
+                    if (slot < 0 || slot >= belt.Length || team != slot%4 || skill != belt[slot] ||
+                        cast[slot] != 0 || step < 120 || step > 240 || (eliminate && team == 0))
+                        throw new Exception("Wrong delay, duplicate payment or changed belt result");
+                    cast[slot] = step;
+                };
+                // Land in every slot in a single step. The belt moves past
+                // the second landing point before even the shortest delay.
+                for (int slot = 0; slot < belt.Length; ++slot)
+                {
+                    table.SpawnMarble(slot%4,1024+slot);
+                    Marble m = table.balls[slot];
+                    m.p = new Vector2(BeltOrigin + slot*BeltSpacing + (slot == 1 ? 2f : 26f), BottomFloor-m.radius);
+                    m.v = new Vector2(0,100);
+                }
+                table.Step(dt);
+                if (lands != belt.Length || table.Flights.Count != lands || table._queue.Count != lands)
+                    throw new Exception("Belt effects or replacement marbles delayed until casting");
+                if (eliminate) table.Kill(0);
+                table.Step(0);
+                if (table.Progress(table.Flights[0]) != 0) throw new Exception("Transfer advanced during pause");
+                for (step = 1; step <= 241; ++step) table.Step(dt);
+                if (table.Flights.Count != 0 || deaths != (eliminate ? 1 : 0))
+                    throw new Exception("Skill still pending after four seconds");
+                for (int slot = 0; slot < belt.Length; ++slot)
+                    if (cast[slot] == 0 && !(eliminate && slot%4 == 0))
+                        throw new Exception("Missed a skill");
+                return cast;
+            }
+            int[] a = Run(false), b = Run(false);
+            Run(true);
+            if (Array.TrueForAll(a, x => x == a[0]))
+                throw new Exception("Skills must have independent 2–4 second delays");
+            for (int slot = 0; slot < a.Length; ++slot)
+                if (a[slot] != b[slot]) throw new Exception("Replay changed skill timing");
+            Debug.Log($"TideChecks: six simultaneous skills after {string.Join("/",a)} table steps at 60 steps/s. Replays, cancellation, gravity and rebounds OK");
+        }
+
         private static void CheckCrowdedTable(float time, double value)
         {
             float opening = Slots[3].left - Slots[2].right - 2 * DividerRadius;
@@ -123,7 +230,7 @@ namespace Tide
             }
             if (paid != count || table.balls.Count + table.pipes.Count + table._queue.Count != count)
                 throw new Exception("Crowded table blocked or lost a marble");
-            Debug.Log($"TideChecks: {paid} large marbles reached the skill belt in {steps / (120 * TideGame.BasePace):F1}s");
+            Debug.Log($"TideChecks: {paid} large marbles landed and cast in {steps / (120 * TideGame.BasePace):F1}s");
         }
     }
 }

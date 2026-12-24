@@ -1,33 +1,76 @@
 using System;
 using UnityEngine;
+using Kind = Tide.BattleEffects.Kind;
 
 namespace Tide
 {
     public sealed class TideSound : IDisposable
     {
-        private const int SampleRate = 22050;
-        private const int PoolSize = 12;
+        // Effects are short, mono, preloaded samples. The music has its own
+        // two sources and never participates in the effects volume budget.
+        private enum Cue
+        {
+            Peg, Rail, Scoop, Launcher, Landing, Reload, Shield, Storm, Orb,
+            ChargeHalf, Charge, ChargeDouble, ChargeQuad, RailShot,
+            Breach, Arcing, Spark1, Spark2, Spark3, Deflect, Impact, Shatter, Supernova
+        }
 
-        // Soft pentatonic chime frequencies per faction (Ruby, Emerald, Sapphire, Gold).
-        private static readonly float[] TeamPitch = { 1.00f, 1.1225f, 1.2599f, 1.4983f };
+        private sealed class Voice
+        {
+            internal readonly AudioSource source;
+            internal float level;
 
-        private GameObject _host;
-        private AudioSource _bgm;
-        private AudioSource[] _pool;
-        private int _poolCursor;
+            internal Voice(GameObject host, int priority)
+            {
+                source = host.AddComponent<AudioSource>();
+                source.playOnAwake = false;
+                source.spatialBlend = 0;
+                source.priority = priority;
+                source.volume = 0;
+            }
 
-        private AudioClip _bgmClip;
-        private AudioClip[] _impactClips; // 0 peg, 1 rail, 2 multiplier, 3 launch
-        private AudioClip[] _skillClips;  // 0 storm, 1 gun, 2 shield, 3 orb, 4 snipe
-        private AudioClip _killClip;
+            internal void Start(AudioClip clip, float pitch, float pan, float offset = 0)
+            {
+                source.Stop();
+                source.clip = clip;
+                source.pitch = pitch;
+                source.panStereo = pan;
+                source.timeSamples = (int)(Mathf.Clamp01(offset) * (clip.samples - 1));
+                source.volume = 0;
+                source.Play();
+            }
 
-        private readonly float[] _impactLastTime = new float[4];
-        private readonly float[] _skillLastTime = new float[5];
-        private float _killLastTime = -10f;
-        private bool _muted;
-        private float _effectsGain = 1f;
-        private bool _disposed;
-        private uint _rng = 0x73F1A92Du;
+            internal void Stop()
+            {
+                source.Stop();
+                level = 0;
+            }
+        }
+
+        private sealed class Coil
+        {
+            internal Voice voice;
+            internal Shot shot;
+            internal bool seen;
+        }
+
+        private sealed class Arc
+        {
+            internal Voice voice;
+            internal float until, nextSpark, pan;
+        }
+
+        internal readonly TideMusic Music;
+        private readonly GameObject _host;
+        private readonly AudioClip[] _clips;
+        private readonly float[] _ready;
+        private readonly Voice[] _table, _skills, _impacts;
+        private readonly Coil[] _coils = new Coil[5];
+        private readonly Arc[] _arcs = new Arc[4];
+        private readonly int[] _deathTick = new int[4];
+        private readonly System.Random _random = new(43761);
+        private float _effectsGain = 1, _focusUntil, _mix = 1;
+        private bool _muted, _finished;
 
         public bool Muted
         {
@@ -36,14 +79,8 @@ namespace Tide
             {
                 if (_muted == value) return;
                 _muted = value;
-                if (_bgm != null) _bgm.mute = _muted;
-                if (_pool != null)
-                {
-                    for (int i = 0; i < _pool.Length; i++)
-                    {
-                        if (_pool[i] != null) _pool[i].mute = _muted;
-                    }
-                }
+                Music.Muted = value;
+                if (value) Silence();
             }
         }
 
@@ -51,394 +88,292 @@ namespace Tide
         {
             _host = new GameObject("TideSound") { hideFlags = HideFlags.HideAndDontSave };
             if (Application.isPlaying) UnityEngine.Object.DontDestroyOnLoad(_host);
-
-            _bgmClip = SynthAmbientLoop(12.0f);
-            _impactClips = new[]
+            Music = new TideMusic(_host);
+            _clips = new AudioClip[Enum.GetValues(typeof(Cue)).Length];
+            _ready = new float[_clips.Length];
+            for (int i = 0; i < _clips.Length; ++i)
             {
-                SynthPeg(),
-                SynthRail(),
-                SynthMultiplier(),
-                SynthLaunch()
-            };
-            _skillClips = new[]
-            {
-                SynthStorm(),
-                SynthGun(),
-                SynthShield(),
-                SynthOrb(),
-                SynthSnipe()
-            };
-            _killClip = SynthKill();
-
-            _bgm = _host.AddComponent<AudioSource>();
-            _bgm.playOnAwake = false;
-            _bgm.loop = true;
-            _bgm.spatialBlend = 0f;
-            _bgm.volume = 0.14f;
-            _bgm.clip = _bgmClip;
-            _bgm.Play();
-
-            _pool = new AudioSource[PoolSize];
-            for (int i = 0; i < PoolSize; i++)
-            {
-                var src = _host.AddComponent<AudioSource>();
-                src.playOnAwake = false;
-                src.loop = false;
-                src.spatialBlend = 0f;
-                _pool[i] = src;
+                _clips[i] = Resources.Load<AudioClip>("Effects/" + (Cue)i);
+                if (!_clips[i]) Debug.LogError($"Missing sound effect {(Cue)i}");
             }
 
-            for (int i = 0; i < _impactLastTime.Length; i++) _impactLastTime[i] = -10f;
-            for (int i = 0; i < _skillLastTime.Length; i++) _skillLastTime[i] = -10f;
+            // Reserve voices so even a crowded board can't steal a cannon
+            // shot, shattering shield or reactor detonation.
+            _table = Pool(7, 170);
+            _skills = Pool(6, 100);
+            _impacts = Pool(5, 24);
+            for (int i = 0; i < _coils.Length; ++i)
+                _coils[i] = new Coil { voice = new Voice(_host, 48) };
+            for (int i = 0; i < _arcs.Length; ++i)
+            {
+                _arcs[i] = new Arc { voice = new Voice(_host, 75) };
+                _arcs[i].voice.source.loop = true;
+            }
+        }
+
+        private Voice[] Pool(int count, int priority)
+        {
+            var pool = new Voice[count];
+            for (int i = 0; i < count; ++i) pool[i] = new Voice(_host, priority);
+            return pool;
         }
 
         internal void Levels(int music, int effects)
         {
-            _bgm.volume = 0.014f * music;
-            _effectsGain = effects * 0.1f;
-            if (effects == 0) foreach (var source in _pool) source.Stop();
+            Music.Gain = .04f * music;
+            _effectsGain = .1f * effects;
+            if (effects == 0) Silence();
+        }
+
+        internal void Reset()
+        {
+            Silence();
+            _finished = false;
+            Array.Fill(_deathTick, -1);
+        }
+
+        private void Silence()
+        {
+            foreach (var v in _table) v.Stop();
+            foreach (var v in _skills) v.Stop();
+            foreach (var v in _impacts) v.Stop();
+            StopContinuous();
+            Array.Clear(_ready, 0, _ready.Length);
+            _focusUntil = 0;
+            _mix = 1;
+        }
+
+        private void StopContinuous()
+        {
+            foreach (var c in _coils)
+            {
+                if (c.shot != null) c.voice.Stop();
+                c.shot = null;
+            }
+            foreach (var arc in _arcs)
+            {
+                if (arc.voice.level > 0) arc.voice.Stop();
+                arc.until = arc.nextSpark = 0;
+            }
+        }
+
+        private float Range(float a, float b) => Mathf.Lerp(a,b,(float)_random.NextDouble());
+
+        private void Play(Voice[] pool, Cue cue, float level, float pan, float gap, float pitch = 1)
+        {
+            int index = (int)cue;
+            float now = Time.unscaledTime;
+            if (_muted || _effectsGain <= 0 || now < _ready[index] || !_clips[index]) return;
+            Voice selected = null;
+            float oldest = -1;
+            foreach (var v in pool)
+            {
+                if (!v.source.isPlaying) { selected = v; oldest = 1; break; }
+                float age = v.source.time / v.source.clip.length;
+                if (age > oldest) { oldest = age; selected = v; }
+            }
+            if (oldest < .4f && pool != _impacts) return;
+            _ready[index] = now + gap;
+            selected.Start(_clips[index],pitch,pan);
+            selected.level = level;
+            if (pool == _impacts) _focusUntil = now + (cue == Cue.Supernova ? .53f : .29f);
         }
 
         internal void MenuSound(bool confirm)
         {
-            if (_muted || _disposed) return;
-            PlayOne(_impactClips[confirm ? 2 : 0], confirm ? 0.13f : 0.06f, confirm ? 1.15f : 1.6f, 0);
+            Play(_table,confirm ? Cue.Scoop : Cue.Peg, confirm ? .052f : .067f,0,0,confirm ? 1.24f : 1.14f);
         }
 
-        public void Impact(int team, Vector2 p, int kind)
+        private static float TablePan(float x) => Mathf.Clamp((x-PinTable.CenterX)/355f,-.46f,.46f);
+
+        internal void Impact(int team, Vector2 p, int kind)
         {
-            if (_disposed || _muted || kind < 0 || kind >= _impactClips.Length) return;
-            float now = Time.realtimeSinceStartup;
-            float minGap = kind == 0 ? 0.042f : (kind == 1 ? 0.065f : (kind == 2 ? 0.08f : 0.075f));
-            if (now - _impactLastTime[kind] < minGap) return;
-            _impactLastTime[kind] = now;
-
-            int t = ClampTeam(team);
-            float vol = kind == 0 ? 0.10f : (kind == 1 ? 0.055f : (kind == 2 ? 0.19f : 0.07f));
-            float pitch = TeamPitch[t] * (kind == 1 ? 0.92f : 1.0f) * RandRange(0.97f, 1.03f);
-            float pan = Mathf.Clamp((p.x - 186f) / 220f, -0.55f, 0.55f);
-            PlayOne(_impactClips[kind], vol, pitch, pan);
-        }
-
-        public void Cast(int team, Skill skill, double amount, Vector2 p, bool deathrattle)
-        {
-            if (_disposed || _muted) return;
-            int idx = (int)skill;
-            if (idx < 0 || idx >= _skillClips.Length) return;
-
-            float now = Time.realtimeSinceStartup;
-            float minGap = skill == Skill.Gun ? 0.09f : 0.11f;
-            if (now - _skillLastTime[idx] < minGap) return;
-            _skillLastTime[idx] = now;
-
-            float mag = 0.25f;
-            if (amount > 16.0 && !double.IsNaN(amount) && !double.IsInfinity(amount))
+            if (_finished || _muted || _effectsGain == 0) return;
+            float pitch = .94f + .039f*team + Range(-.05f,.05f);
+            float pan = TablePan(p.x);
+            switch (kind)
             {
-                mag = Mathf.Clamp01((float)((Math.Log(amount, 2.0) - 4.0) / 25.0));
+                case 0: Play(_table,Cue.Peg,.032f,pan,.105f,pitch); break;
+                case 1: Play(_table,Cue.Rail,.026f,pan,.15f,pitch); break;
+                case 2: Play(_table,Cue.Scoop,.029f,pan,.20f,pitch); break;
+                case 3: Play(_table,Cue.Launcher,.022f,pan,.17f,pitch); break;
+            }
+        }
+
+        internal void Land(PinTable.SkillFlight flight)
+        {
+            if (!_finished) Play(_table,Cue.Landing,.058f,TablePan(flight.point.x),.1f,Range(.95f,1.07f));
+        }
+
+        internal void OnBurst(BattleEffects.Burst e)
+        {
+            if (_finished || _muted || _effectsGain == 0) return;
+            float pan = (e.point.x/Battle.GridSize - .5f) * 1.12f;
+            switch (e.kind)
+            {
+                case Kind.Launch:
+                    // The four synchronized opening muzzles share one centred shot.
+                    Play(_impacts,Cue.RailShot,.34f,e.size > 1 ? 0 : pan,.055f,Range(.96f,1.03f));
+                    break;
+                case Kind.Convergence:
+                    Play(_impacts,Cue.Supernova,.265f,0,.12f,1.16f);
+                    Play(_skills,Cue.Breach,.16f,0,.20f,.82f);
+                    break;
+                case Kind.Breach:
+                case Kind.Strike:
+                    // These are already aggregated, paid captures of hostile
+                    // cells. One moving arc per faction, never one per pellet.
+                    float now = Time.unscaledTime;
+                    var arc = _arcs[e.team];
+                    arc.pan = pan;
+                    arc.until = now + .095f;
+                    if (e.kind == Kind.Breach)
+                    {
+                        Play(_skills,Cue.Breach,.133f,pan,.17f,Range(.9f,1.1f));
+                        arc.nextSpark = now + .10f;
+                    }
+                    else if (now >= arc.nextSpark)
+                    {
+                        arc.nextSpark = now + Range(.105f,.215f);
+                        var spark = (Cue)((int)Cue.Spark1 + _random.Next(3));
+                        Play(_skills,spark,.092f*e.size,pan,.115f,Range(.82f,1.19f));
+                    }
+                    break;
+                case Kind.Shatter:
+                    Play(_impacts,Cue.Shatter,.29f,pan,.085f,Range(.95f,1.04f));
+                    break;
+                case Kind.Nova:
+                    _deathTick[e.team] = e.tick;
+                    Play(_impacts,Cue.Supernova,.34f,pan*.58f,.12f,Range(.97f,1.02f));
+                    break;
+                case Kind.Collapse:
+                    // The deathrattle spawns an orb in the same tick.
+                    if (_deathTick[e.team] != e.tick)
+                        Play(_skills,Cue.Orb,.125f,pan,.13f,Range(.94f,1.06f));
+                    break;
+                case Kind.Tempest: Play(_skills,Cue.Storm,.13f,pan,.16f); break;
+                case Kind.Barrier: Play(_skills,Cue.Shield,.085f,pan,.14f); break;
+                case Kind.Reload: Play(_skills,Cue.Reload,.105f,pan,.14f); break;
+                case Kind.Rebound:
+                    if (e.size > 1) Play(_skills,Cue.Impact,.048f,pan,.23f,.86f);
+                    else Play(_skills,Cue.Deflect,.085f,pan,.18f,Range(.88f,1.1f));
+                    break;
+                case Kind.Contact:
+                    if (e.size >= 1) Play(_skills,Cue.Impact,.068f,pan,.24f,Range(.95f,1.18f));
+                    break;
+            }
+        }
+
+        // The cannon's age is authoritative, including a seek or mid-charge
+        // speed change. Pre-stretched takes preserve the sweep at all four speeds.
+        private void Charges(Battle battle, float speed)
+        {
+            foreach (var c in _coils) c.seen = false;
+            foreach (Shot shot in battle.shots)
+            {
+                if (!shot.Charging || (shot.opening && shot.team != 0)) continue;
+                float rate = speed * Battle.ChargeTime / shot.ChargeDuration;
+                Cue cue = rate <= .75f ? Cue.ChargeHalf : rate <= 1.5f ? Cue.Charge :
+                    rate <= 3 ? Cue.ChargeDouble : Cue.ChargeQuad;
+                AudioClip clip = _clips[(int)cue];
+                float pitch = Mathf.Clamp(clip.length*speed*TideGame.BasePace/shot.ChargeDuration,.2f,3f);
+                Coil coil = null;
+                foreach (var c in _coils)
+                {
+                    if (c.shot == shot) { coil = c; break; }
+                    if (coil == null && c.shot == null) coil = c;
+                }
+                if (coil == null) continue;
+                float u = Mathf.Clamp01(1 + shot.age / shot.ChargeDuration);
+                float pan = shot.opening ? 0 : (shot.p.x - .5f)*1.12f;
+                var v = coil.voice;
+                var src = v.source;
+                if (coil.shot != shot || src.clip != clip ||
+                    (u < .94f && (!src.isPlaying || Mathf.Abs(src.time - u * clip.length) > .16f)))
+                {
+                    v.Start(clip,pitch,pan,u);
+                    coil.shot = shot;
+                }
+                src.panStereo = pan;
+                src.pitch = pitch;
+                v.level = .206f;
+                coil.seen = true;
+            }
+            foreach (var c in _coils)
+            {
+                if (c.shot == null || c.seen) continue;
+                c.voice.Stop();
+                c.shot = null;
+            }
+        }
+
+        private void Arcs(float dt)
+        {
+            foreach (var a in _arcs)
+            {
+                var v = a.voice;
+                bool hot = Time.unscaledTime < a.until;
+                if (!hot && v.level == 0) continue;
+                if (hot && !v.source.isPlaying)
+                    v.Start(_clips[(int)Cue.Arcing], Range(.91f,1.08f),a.pan,Range(0,.8f));
+                v.source.panStereo = Mathf.MoveTowards(v.source.panStereo, a.pan, dt*5);
+                v.level = Mathf.MoveTowards(v.level,hot ? .061f : 0,dt*(hot ? 1.95f : .68f));
+                if (v.level == 0) v.Stop();
+            }
+        }
+
+        internal void Update(Battle battle, bool paused, float speed)
+        {
+            Music.Update(battle);
+            if (_muted || _effectsGain == 0) return;
+            float dt = Mathf.Min(Time.unscaledDeltaTime,.1f);
+            if (battle != null && battle.winner >= 0) _finished = true;
+            if (battle == null || paused || _finished) StopContinuous();
+            else
+            {
+                Charges(battle,speed);
+                Arcs(dt);
             }
 
-            int t = ClampTeam(team);
-            float baseVol = skill == Skill.Gun ? 0.085f : (skill == Skill.Storm ? 0.18f : 0.14f);
-            float vol = baseVol * (0.72f + 0.55f * mag) * (deathrattle ? 1.15f : 1f);
-            float pitch = TeamPitch[t] * (deathrattle ? 1.15f : 1.0f) * RandRange(0.98f, 1.02f);
-            float pan = deathrattle ? ((t & 1) == 0 ? -.35f : .35f)
-                                    : Mathf.Clamp((p.x - 186f) / 260f, -0.45f, 0.45f);
-            PlayOne(_skillClips[idx], Mathf.Min(0.32f, vol), pitch, pan);
-        }
-
-        public void Kill(int team)
-        {
-            if (_disposed || _muted) return;
-            float now = Time.realtimeSinceStartup;
-            if (now - _killLastTime < 0.25f) return;
-            _killLastTime = now;
-
-            int t = ClampTeam(team);
-            PlayOne(_killClip, 0.26f, Mathf.Lerp(0.88f, 1.04f, t / 3f), 0f);
+            // Only secondary effects yield to a major hit. The upper bound
+            // on simultaneous peaks leaves room for both music voices.
+            float focus = Mathf.Clamp01((_focusUntil - Time.unscaledTime)*6);
+            float board = 1-.78f*focus, skills = 1-.5f*focus;
+            // Keep the sweep audible above pin chatter and older beams.
+            foreach (var c in _coils)
+                if (c.shot != null) { board *= .56f; skills *= .7f; break; }
+            float sum = 0;
+            float Active(Voice v)
+            {
+                if (v.level > 0 && !v.source.isPlaying) v.level = 0;
+                return v.level;
+            }
+            foreach (var v in _table) sum += Active(v)*board;
+            foreach (var v in _skills) sum += Active(v)*skills;
+            foreach (var v in _impacts) sum += Active(v);
+            foreach (var c in _coils) sum += c.voice.level;
+            foreach (var a in _arcs) sum += a.voice.level*skills;
+            float budget = Mathf.Min(1, .53f / Mathf.Max(.001f,sum));
+            _mix = Mathf.Min(budget,_mix+dt*3);
+            float gain = _effectsGain * _mix;
+            void Apply(Voice v, float scale)
+            {
+                if (v.level > 0) v.source.volume = gain * scale * v.level;
+            }
+            foreach (var v in _table) Apply(v,board);
+            foreach (var v in _skills) Apply(v,skills);
+            foreach (var v in _impacts) Apply(v,1);
+            foreach (var c in _coils) Apply(c.voice,1);
+            foreach (var a in _arcs) Apply(a.voice,skills);
         }
 
         public void Dispose()
         {
-            if (_disposed) return;
-            _disposed = true;
-
-            if (_bgm != null) { _bgm.Stop(); _bgm.clip = null; }
-            if (_pool != null)
-            {
-                for (int i = 0; i < _pool.Length; i++)
-                {
-                    if (_pool[i] != null) { _pool[i].Stop(); _pool[i].clip = null; }
-                }
-                _pool = null;
-            }
-
-            DestroyObj(ref _bgmClip);
-            DestroyObj(ref _killClip);
-            if (_impactClips != null)
-            {
-                for (int i = 0; i < _impactClips.Length; i++) DestroyObj(ref _impactClips[i]);
-                _impactClips = null;
-            }
-            if (_skillClips != null)
-            {
-                for (int i = 0; i < _skillClips.Length; i++) DestroyObj(ref _skillClips[i]);
-                _skillClips = null;
-            }
-            DestroyObj(ref _host);
-        }
-
-        private void PlayOne(AudioClip clip, float volume, float pitch, float pan)
-        {
-            if (clip == null || _pool == null) return;
-            AudioSource src = null;
-            for (int i = 0; i < _pool.Length; i++)
-            {
-                int idx = (_poolCursor + i) % _pool.Length;
-                if (!_pool[idx].isPlaying)
-                {
-                    src = _pool[idx];
-                    _poolCursor = (idx + 1) % _pool.Length;
-                    break;
-                }
-            }
-            if (src == null)
-            {
-                src = _pool[_poolCursor];
-                _poolCursor = (_poolCursor + 1) % _pool.Length;
-            }
-            src.clip = clip;
-            src.volume = volume * _effectsGain;
-            src.pitch = pitch;
-            src.panStereo = pan;
-            src.mute = _muted;
-            src.Play();
-        }
-
-        // =====================================================================
-        // Procedural Synthesizers (quiet, warm, cosmic ambient & glassy chimes)
-        // =====================================================================
-
-        private static AudioClip SynthAmbientLoop(float seconds)
-        {
-            int n = (int)(SampleRate * seconds);
-            var data = new float[n];
-            // Soft Dmaj9 / F#m7 dreamy cosmic loop (exact integer cycle counts for click-free looping).
-            float[] freqs = { 146.83f, 220.00f, 277.18f, 329.63f, 440.00f, 554.37f };
-            float[] amps = { 0.22f, 0.16f, 0.12f, 0.11f, 0.06f, 0.04f };
-            for (int i = 0; i < n; i++)
-            {
-                float t = i / (float)SampleRate;
-                float u = i / (float)n;
-                float s = 0f;
-                for (int k = 0; k < freqs.Length; k++)
-                {
-                    float cycles = Mathf.Round(freqs[k] * seconds);
-                    float phase = 2f * Mathf.PI * cycles * u;
-                    float swell = 0.55f + 0.45f * Mathf.Sin(2f * Mathf.PI * (k + 1) * u + k * 0.9f);
-                    s += Mathf.Sin(phase) * amps[k] * swell;
-                }
-                // Delicate periodic crystalline harp pulses (integer-aligned to loop).
-                float beat = (u * 8f) % 1f;
-                int noteIdx = ((int)(u * 8f)) % 4;
-                float chimeF = Mathf.Round((noteIdx == 0 ? 587.33f : noteIdx == 1 ? 659.25f : noteIdx == 2 ? 739.99f : 880.00f) * seconds) / seconds;
-                float env = Mathf.Exp(-beat * 5.5f) * Mathf.Clamp01(beat * 40f);
-                s += Mathf.Sin(2f * Mathf.PI * chimeF * t) * env * 0.06f;
-                data[i] = Mathf.Clamp(s * 0.55f, -0.95f, 0.95f);
-            }
-            return MakeClip("Tide_Ambient", data);
-        }
-
-        private static AudioClip SynthPeg()
-        {
-            int n = (int)(SampleRate * 0.11f);
-            var data = new float[n];
-            for (int i = 0; i < n; i++)
-            {
-                float t = i / (float)SampleRate;
-                float env = Mathf.Exp(-t * 36f) * Mathf.Clamp01(t * 900f);
-                float s = Mathf.Sin(2f * Mathf.PI * 1046.5f * t) * 0.72f +
-                          Mathf.Sin(2f * Mathf.PI * 2093.0f * t) * 0.28f;
-                data[i] = s * env * 0.65f;
-            }
-            return MakeClip("Tide_Peg", data);
-        }
-
-        private static AudioClip SynthRail()
-        {
-            int n = (int)(SampleRate * 0.065f);
-            var data = new float[n];
-            for (int i = 0; i < n; i++)
-            {
-                float t = i / (float)SampleRate;
-                float env = Mathf.Exp(-t * 58f) * Mathf.Clamp01(t * 1000f);
-                float s = Mathf.Sin(2f * Mathf.PI * 420f * t) * 0.68f +
-                          Mathf.Sin(2f * Mathf.PI * 780f * t) * 0.32f;
-                data[i] = s * env * 0.5f;
-            }
-            return MakeClip("Tide_Rail", data);
-        }
-
-        private static AudioClip SynthMultiplier()
-        {
-            int n = (int)(SampleRate * 0.28f);
-            var data = new float[n];
-            for (int i = 0; i < n; i++)
-            {
-                float t = i / (float)SampleRate;
-                float e1 = Mathf.Exp(-t * 13f) * Mathf.Clamp01(t * 600f);
-                float t2 = Mathf.Max(0f, t - 0.055f);
-                float e2 = t >= 0.055f ? Mathf.Exp(-t2 * 11f) * Mathf.Clamp01(t2 * 600f) : 0f;
-                float s = Mathf.Sin(2f * Mathf.PI * 783.99f * t) * e1 * 0.55f +
-                          Mathf.Sin(2f * Mathf.PI * 1174.66f * t2) * e2 * 0.60f +
-                          Mathf.Sin(2f * Mathf.PI * 1567.98f * t2) * e2 * 0.22f;
-                data[i] = s * 0.72f;
-            }
-            return MakeClip("Tide_Mult", data);
-        }
-
-        private static AudioClip SynthLaunch()
-        {
-            int n = (int)(SampleRate * 0.09f);
-            var data = new float[n];
-            float phase = 0f;
-            for (int i = 0; i < n; i++)
-            {
-                float t = i / (float)SampleRate;
-                float freq = Mathf.Lerp(260f, 115f, t / 0.09f);
-                phase += 2f * Mathf.PI * freq / SampleRate;
-                float env = Mathf.Exp(-t * 42f) * Mathf.Clamp01(t * 700f);
-                data[i] = Mathf.Sin(phase) * env * 0.55f;
-            }
-            return MakeClip("Tide_Launch", data);
-        }
-
-        private AudioClip SynthStorm()
-        {
-            int n = (int)(SampleRate * 0.44f);
-            var data = new float[n];
-            float lp = 0f;
-            for (int i = 0; i < n; i++)
-            {
-                float t = i / (float)SampleRate;
-                float env = Mathf.Sin(Mathf.Clamp01(t / 0.44f) * Mathf.PI);
-                env = Mathf.Pow(env, 0.85f);
-                float noise = RandRange(-1f, 1f);
-                lp += (noise - lp) * 0.09f;
-                float chord = Mathf.Sin(2f * Mathf.PI * 293.66f * t) * 0.30f +
-                              Mathf.Sin(2f * Mathf.PI * 440.00f * t) * 0.24f +
-                              Mathf.Sin(2f * Mathf.PI * 659.25f * t) * 0.16f;
-                data[i] = (lp * 0.55f + chord * 0.55f) * env * 0.72f;
-            }
-            return MakeClip("Tide_Storm", data);
-        }
-
-        private static AudioClip SynthGun()
-        {
-            int n = (int)(SampleRate * 0.075f);
-            var data = new float[n];
-            float phase = 0f;
-            for (int i = 0; i < n; i++)
-            {
-                float t = i / (float)SampleRate;
-                float f = Mathf.Lerp(540f, 210f, t / 0.075f);
-                phase += 2f * Mathf.PI * f / SampleRate;
-                float env = Mathf.Exp(-t * 50f) * Mathf.Clamp01(t * 950f);
-                data[i] = Mathf.Sin(phase) * env * 0.55f;
-            }
-            return MakeClip("Tide_Gun", data);
-        }
-
-        private static AudioClip SynthShield()
-        {
-            int n = (int)(SampleRate * 0.36f);
-            var data = new float[n];
-            for (int i = 0; i < n; i++)
-            {
-                float t = i / (float)SampleRate;
-                float env = Mathf.Exp(-t * 8.5f) * Mathf.Clamp01(t * 320f);
-                float s = Mathf.Sin(2f * Mathf.PI * 587.33f * t) * 0.52f +
-                          Mathf.Sin(2f * Mathf.PI * 880.00f * t) * 0.34f +
-                          Mathf.Sin(2f * Mathf.PI * 1760.00f * t) * 0.14f;
-                data[i] = s * env * 0.65f;
-            }
-            return MakeClip("Tide_Shield", data);
-        }
-
-        private static AudioClip SynthOrb()
-        {
-            int n = (int)(SampleRate * 0.38f);
-            var data = new float[n];
-            for (int i = 0; i < n; i++)
-            {
-                float t = i / (float)SampleRate;
-                float env = Mathf.Sin(Mathf.Clamp01(t / 0.38f) * Mathf.PI);
-                float s = Mathf.Sin(2f * Mathf.PI * 196.00f * t) * 0.55f +
-                          Mathf.Sin(2f * Mathf.PI * 293.66f * t) * 0.30f +
-                          Mathf.Sin(2f * Mathf.PI * 392.00f * t) * 0.15f;
-                data[i] = s * env * 0.68f;
-            }
-            return MakeClip("Tide_Orb", data);
-        }
-
-        private static AudioClip SynthSnipe()
-        {
-            int n = (int)(SampleRate * 0.24f);
-            var data = new float[n];
-            float phase = 0f;
-            for (int i = 0; i < n; i++)
-            {
-                float t = i / (float)SampleRate;
-                float f = Mathf.Lerp(1760f, 880f, Mathf.Clamp01(t / 0.18f));
-                phase += 2f * Mathf.PI * f / SampleRate;
-                float env = Mathf.Exp(-t * 16f) * Mathf.Clamp01(t * 950f);
-                data[i] = (Mathf.Sin(phase) * 0.72f + Mathf.Sin(phase * 1.5f) * 0.28f) * env * 0.62f;
-            }
-            return MakeClip("Tide_Snipe", data);
-        }
-
-        private static AudioClip SynthKill()
-        {
-            int n = (int)(SampleRate * 0.90f);
-            var data = new float[n];
-            for (int i = 0; i < n; i++)
-            {
-                float t = i / (float)SampleRate;
-                float env = Mathf.Exp(-t * 3.8f) * Mathf.Clamp01(t * 220f);
-                float s = Mathf.Sin(2f * Mathf.PI * 110.00f * t) * 0.48f +
-                          Mathf.Sin(2f * Mathf.PI * 164.81f * t) * 0.28f +
-                          Mathf.Sin(2f * Mathf.PI * 220.00f * t) * 0.16f +
-                          Mathf.Sin(2f * Mathf.PI * 523.25f * t) * Mathf.Exp(-t * 7.5f) * 0.18f;
-                data[i] = s * env * 0.78f;
-            }
-            return MakeClip("Tide_Kill", data);
-        }
-
-        private static AudioClip MakeClip(string name, float[] data)
-        {
-            var clip = AudioClip.Create(name, data.Length, 1, SampleRate, false);
-            clip.SetData(data, 0);
-            return clip;
-        }
-
-        private float RandRange(float min, float max)
-        {
-            _rng = _rng * 1664525u + 1013904223u;
-            return min + ((_rng & 0x00FFFFFFu) / 16777216f) * (max - min);
-        }
-
-        private static int ClampTeam(int team)
-        {
-            if (team < 0) return 0;
-            if (team > 3) return 3;
-            return team;
-        }
-
-        private static void DestroyObj<T>(ref T obj) where T : UnityEngine.Object
-        {
-            if (obj == null) return;
-            if (Application.isPlaying) UnityEngine.Object.Destroy(obj);
-            else UnityEngine.Object.DestroyImmediate(obj);
-            obj = null;
+            if (!_host) return;
+            Silence();
+            Music.Stop();
+            if (Application.isPlaying) UnityEngine.Object.Destroy(_host);
+            else UnityEngine.Object.DestroyImmediate(_host);
         }
     }
 }

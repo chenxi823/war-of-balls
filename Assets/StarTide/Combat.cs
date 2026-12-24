@@ -45,7 +45,7 @@ namespace Tide
             Vector2 ray = Rays[i];
             if (s.Charging)
             {
-                float progress = Mathf.Clamp01(1f + s.age / Battle.ChargeTime);
+                float progress = Mathf.Clamp01(1f + s.age / s.ChargeDuration);
                 float burst = 1f - Mathf.Pow(1f - Mathf.Clamp01(progress / .25f), 2);
                 float gather = Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(.20f, 1f, progress));
                 float radius = b.MuzzleRadius * (1f + .41f * burst);
@@ -77,6 +77,7 @@ namespace Tide
             for (int i = 0; i < group.Length; ++i)
             {
                 Shot particle = group[i] ?? (group[i] = new Shot());
+                particle.opening = particle.scattered = particle.assembling = false;
                 particle.bounces = particle.mirror = 0;
                 particle.team = team;
                 particle.skill = skill;
@@ -96,10 +97,16 @@ namespace Tide
             _moving.Add(s);
         }
 
+        // Full power for one diagonal, then a straight line to zero at three.
+        internal static double SnipePower(float age) =>
+            Mathf.Clamp01(1f - (age - SnipeDiagonalTime) / (2f * SnipeDiagonalTime));
+
         void MoveSwarm(Shot s, float dt)
         {
             var b = bases[s.team];
             bool gathering = s.Charging;
+            double retention = 1;
+            float previousAge = s.age;
             s.age += dt;
             if (gathering)
             {
@@ -109,28 +116,34 @@ namespace Tide
                 {
                     s.age = 0;
                     s.launchDir = s.dir;
+                    effects?.Impact(BattleEffects.Kind.Launch, tick, s.team, s.p, s.dir);
                     AddFlash(s.team, s.p, .036f, .14f);
                 }
             }
             else
             {
+                // Expired pellets must not paint or intercept on the final step.
+                if (s.age >= s.maxAge)
+                {
+                    foreach (Shot particle in s.members) particle.energy = 0;
+                    return;
+                }
+                // Apply only this step's relative change. Never refund energy
+                // already spent on tiles or intercepted rounds.
+                if (s.age > SnipeDiagonalTime)
+                    retention = SnipePower(s.age) / SnipePower(previousAge);
                 s.p += s.dir * (s.speed * dt);
                 if (BounceWalls(s))
                 {
                     ++s.bounces;
-                    // Apply the wall loss to each survivor, with no fixed limit on
-                    // reflections. A depleted thread must not reappear on a bounce.
-                    foreach (Shot p in s.members)
-                    {
-                        p.energy *= PelletRetention;
-                        if (p.energy < CellHp) p.energy = 0;
-                    }
+                    effects?.Impact(BattleEffects.Kind.Rebound, tick, s.team, s.p, s.dir);
                 }
             }
             for (int i = 0; i < s.members.Length; ++i)
             {
                 Shot particle = s.members[i];
                 if (particle.energy <= 0) continue;
+                particle.energy *= retention;
                 Vector2 next = SnipePoint(s, b, i);
                 particle.assembling = gathering;
                 Move(particle, ClampUv(next, particle.radius), particle.radius);
@@ -139,7 +152,8 @@ namespace Tide
 
         void MoveFront(Wave w, float dt)
         {
-            w.life = Mathf.Max(0, w.life - dt / w.dur);
+            w.elapsed += dt;
+            w.life = Mathf.Max(0, 1 - (float)(w.elapsed / w.dur));
             w.radius = Mathf.Lerp(w.startR, w.endR, 1 - w.life);
             if (w.members == null) return; // non-damaging victory pulse
             float angle = (w.radius - w.startR) * ArcBend;
@@ -163,8 +177,8 @@ namespace Tide
         // A storm can reverse at either wall and retain its original curvature.
         static float Fold(float x, float r, int axis, ref int mirror)
         {
-            // The maximum front radius (1.26) spans at most two wall crossings.
-            for (int i = 0; i < 2 && (x < r || x > 1-r); ++i)
+            // Late in a storm the unfolded path can span three walls per axis.
+            while (x < r || x > 1-r)
             {
                 mirror ^= axis;
                 x = x < r ? 2*r - x : 2*(1-r) - x;
@@ -205,7 +219,8 @@ namespace Tide
             _moving.Clear();
             foreach (Shot s in shots)
             {
-                if (s.skill == Skill.Snipe) MoveSwarm(s, dt);
+                if (s.opening) MoveOpening(s, dt);
+                else if (s.skill == Skill.Snipe) MoveSwarm(s, dt);
                 else
                 {
                     s.age += dt;
@@ -225,6 +240,8 @@ namespace Tide
                     if (BounceWalls(s))
                     {
                         ++s.bounces;
+                        if (s.skill == Skill.Orb)
+                            effects?.Impact(BattleEffects.Kind.Rebound, tick, s.team, s.p, s.dir, 1.6f);
                         if (s.skill == Skill.Gun)
                         {
                             s.energy *= PelletRetention;
@@ -237,7 +254,7 @@ namespace Tide
             for (int i = shots.Count-1; i >= 0; --i)
             {
                 var shot = shots[i];
-                if (shot.members != null) shot.energy = SumPellets(shot.members);
+                if (shot.members != null && (!shot.opening || shot.scattered)) shot.energy = SumPellets(shot.members);
                 if (shot.energy > 0 && shot.age < shot.maxAge)
                     continue;
                 if (shot.members != null) { _swarmPool.Push(shot.members); shot.members = null; }
@@ -370,6 +387,12 @@ namespace Tide
 
         void HitBase(Shot s, BaseState target)
         {
+            if (s.team != target.team)
+            {
+                Vector2 normal = Norm(s.p - target.p, -target.dir);
+                effects?.Impact(BattleEffects.Kind.Contact, tick, target.team,
+                    target.p + normal * target.HitRadius, normal, s.skill == Skill.Gun ? .45f : 1f);
+            }
             if (target.shield <= 0)
             {
                 if (s.team != target.team) ApplyHit(target, s.energy);

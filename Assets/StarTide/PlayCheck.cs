@@ -63,6 +63,10 @@ namespace Tide
             if (probe) StartCoroutine(TideGame.ControlProbe());
             bool menus = Array.IndexOf(Environment.GetCommandLineArgs(), "-menuProbe") >= 0;
             if (menus) StartCoroutine(TideGame.MenuProbe());
+            bool music = Array.IndexOf(Environment.GetCommandLineArgs(), "-musicProbe") >= 0;
+            if (music) StartCoroutine(TideGame.MusicProbe());
+            bool effects = Array.IndexOf(Environment.GetCommandLineArgs(), "-effectsProbe") >= 0;
+            if (effects) StartCoroutine(TideGame.EffectsProbe());
             var end = new WaitForEndOfFrame();
             int n = 0, frames = 0, slow = 0, samples = 0, lastDraws = 0;
             double start = Time.realtimeSinceStartupAsDouble, last = start, sample = start;
@@ -104,15 +108,172 @@ namespace Tide
                 }
                 if (elapsed < duration) continue;
                 if (n != shots.Length) Fail("Missing screenshots");
-                if ((probe || menus) && !controlsComplete) Fail("Control probe did not finish");
+                if ((probe || menus || music || effects) && !controlsComplete) Fail("Control probe did not finish");
                 Application.Quit(failed ? 1 : 0);
                 yield break;
             }
         }
     }
 
+    internal sealed partial class TideMusic
+    {
+        // The opt-in player probe skips the middle of each recording, then
+        // exercises the normal overlapping handoff on the actual DSP clock.
+        internal IEnumerator CheckLoop(string expected)
+        {
+            if (_current.clip == null || _current.clip.name != expected || Title != expected ||
+                !_current.isPlaying || NoticeAge < 0 || NoticeAge > 3 || _level != 1)
+            {
+                PlayCheck.Fail($"Music switch: expected {expected}, got {Title} at {NoticeAge:F2}s");
+                yield break;
+            }
+            Debug.Log($"QA music {Title} playing={_current.time:F2}s notice={NoticeAge:F2}s");
+            yield return new WaitForSecondsRealtime(3.1f - NoticeAge);
+            if (NoticeAge < 3) PlayCheck.Fail("Notice timing");
+
+            var track = _tracks[(int)_cue.Value];
+            var outgoing = _current;
+            _next.Stop();
+            int sample = (int)((track.period - 2) * track.clip.frequency);
+            _current.timeSamples = sample;
+            _start = AudioSettings.dspTime - (double)sample / track.clip.frequency;
+            Schedule(_next, track.clip, _start + track.period);
+            bool overlapping = false;
+            var data = new float[1024];
+            float peak = 0;
+            double end = Time.realtimeSinceStartupAsDouble + 8.55;
+            while (Time.realtimeSinceStartupAsDouble < end)
+            {
+                overlapping |= _current.isPlaying && _next.isPlaying &&
+                    _current.volume > .04f && _next.volume > .04f && _next.timeSamples > 0;
+                AudioListener.GetOutputData(data, 0);
+                foreach (float v in data) peak = Mathf.Max(peak, Mathf.Abs(v));
+                yield return null;
+            }
+            if (!overlapping || _current == outgoing || !_current.isPlaying || _current.clip != track.clip ||
+                _current.time < 6 || _current.time > 7.2f || peak < .001f || NoticeAge < 10)
+                PlayCheck.Fail($"Loop {expected}: overlap={overlapping}, position={_current.time:F3}, peak={peak:F4}");
+            Debug.Log($"QA loop {expected} overlap={overlapping} position={_current.time:F3} peak={peak:F4}");
+        }
+    }
+
     public sealed partial class TideGame
     {
+        internal static IEnumerator EffectsProbe()
+        {
+            var g = _instance;
+            g.StartSession(17,0);
+            g.SetSpeedIndex(1);
+            g._sound.Levels(8,8);
+            var sources = Resources.FindObjectsOfTypeAll<AudioSource>();
+            int Playing(string name) => Array.FindAll(sources, s =>
+                s && s.clip && s.clip.name == name && s.isPlaying && s.volume > 0 && !s.mute).Length;
+            void Expect(string name, int count)
+            {
+                int n = Playing(name);
+                if (n != count) PlayCheck.Fail($"{name} expected {count} voices, got {n}");
+            }
+            yield return new WaitForSecondsRealtime(.45f);
+            Expect("ChargeDouble",1);
+            yield return new WaitForSecondsRealtime(1.05f);
+            Expect("RailShot",1);
+            yield return new WaitForSecondsRealtime(.95f);
+            Expect("Supernova",1);
+            // Exercise a normal sniper and pooled projectiles after the opening.
+            g.StartSession(17,6);
+            var b = g._battle;
+            foreach (var home in b.bases) home.ammo = 0;
+            b.commander = 0;
+            b.aimPoint = b.bases[1].p;
+            b.bases[1].shield = 10000;
+            b.Redeem(0,Skill.Snipe,6000000,Vector2.zero,false);
+            var wait = new WaitForSecondsRealtime(.12f);
+            yield return new WaitForSecondsRealtime(.45f);
+            Expect("Charge",1);
+            g.TogglePause();
+            yield return wait;
+            Expect("Charge",0);
+            g.SetSpeedIndex(0);
+            g.TogglePause();
+            yield return wait;
+            Expect("ChargeHalf",1);
+            g.ToggleMute();
+            yield return wait;
+            Expect("ChargeHalf",0);
+            g.ToggleMute();
+            g.SetSpeedIndex(2);
+            yield return wait;
+            Expect("ChargeDouble",1);
+            g._sound.Levels(8,0);
+            yield return wait;
+            Expect("ChargeDouble",0);
+            Expect("星域争夺",1);
+            g._sound.Levels(8,8);
+            g.SetSpeedIndex(3);
+            yield return wait;
+            Expect("ChargeQuad",1);
+            float deadline = Time.unscaledTime + 2;
+            while (Playing("RailShot") == 0 && Time.unscaledTime < deadline) yield return null;
+            Expect("RailShot",1);
+            Expect("ChargeQuad",0);
+            yield return new WaitForSecondsRealtime(.6f);
+            Expect("Shatter",1);
+            Expect("Supernova",1);
+            Expect("Orb",0);
+            if (g.ShowingResults) PlayCheck.Fail("Report before final elimination");
+            b.bases[2].hp = b.bases[3].hp = 0;
+            deadline = Time.unscaledTime + 1;
+            while (b.winner < 0 && Time.unscaledTime < deadline) yield return null;
+            if (b.winner != 0 || !g.ShowingResults || g._resultsElapsed != 0 || b.time != b.winnerAt || g._simAcc != 0)
+                PlayCheck.Fail("Report did not start on winning frame");
+            float belt = g._table.offset;
+            yield return new WaitForSecondsRealtime(2.5f);
+            if (g._table.offset != belt || b.time != b.winnerAt || g._resultsElapsed <= 0 ||
+                g._sound.Music.Title != "唯一的恒星") PlayCheck.Fail("Report clock or finale music");
+            Debug.Log($"QA immediate report winner={b.winner} time={b.time} locked={b.winnerAt} song={g._sound.Music.Title}");
+            g.StartSession(17,0);
+            yield return wait;
+            if (g.ShowingResults || g._resultsElapsed != 0) PlayCheck.Fail("Stale report after restart");
+            Expect("Supernova",0);
+            Expect("Arcing",0);
+            PlayCheck.controlsComplete = true;
+            Debug.Log("QA effects complete: opening, charge speeds, pause, mute, levels, release, shield, knockout, report and reset");
+        }
+
+        internal static IEnumerator MusicProbe()
+        {
+            var g = _instance;
+            var music = g._sound.Music;
+            g._sound.Levels(8,0);
+            g._music = 8;
+            yield return new WaitForSecondsRealtime(1.6f);
+            yield return music.CheckLoop("星噬");
+            g.StartSession(17,0);
+            g.SetSpeedIndex(3);
+            foreach (var song in new[] { "星域争夺", "引力失控", "吞噬纪元", "唯一的恒星" })
+            {
+                yield return new WaitForSecondsRealtime(2.7f);
+                yield return music.CheckLoop(song);
+                if (g._battle.winner < 0)
+                {
+                    var home = Array.Find(g._battle.bases, b => b.alive);
+                    home.shield = home.hp = 0;
+                }
+            }
+            if (!g.ShowingResults) PlayCheck.Fail("Expected report during finale");
+            g.ReturnHome();
+            yield return new WaitForSecondsRealtime(2.7f);
+            if (music.Title != "星噬") PlayCheck.Fail("Menu music did not resume");
+            g.StartSession(18,0);
+            g._battle.bases[0].hp = 0;
+            yield return new WaitForSecondsRealtime(.35f);
+            g._battle.bases[1].hp = 0;
+            yield return new WaitForSecondsRealtime(2.5f);
+            if (music.Title != "吞噬纪元") PlayCheck.Fail("Fast consecutive eliminations");
+            PlayCheck.controlsComplete = true;
+            Debug.Log("QA music complete");
+        }
+
         internal static void CheckFrame(Texture2D shot)
         {
             ComputeViewport(out float scale, out float x0, out float y0);
@@ -130,7 +291,7 @@ namespace Tide
                 }
             }
             if (lit == 0) PlayCheck.Fail("Blank frame");
-            if (_instance._page == Page.Match && !_instance._showingResults && white * 3 > slate)
+            if (_instance._page == Page.Match && !_instance.ShowingResults && white * 3 > slate)
                 PlayCheck.Fail($"Pin field washed out ({white}/{slate} white samples)");
         }
 
@@ -168,6 +329,15 @@ namespace Tide
             float before = g._battle.time;
             yield return wait;
             if (!g._paused || g._battle.time != before) PlayCheck.Fail("Pause menu");
+            Pick(1);
+            float original = g._arena.Effects.Intensity;
+            Pick(4);
+            if (g._page != Page.Settings || g._arena.Effects.Intensity == original ||
+                g._pinView.Intensity != g._arena.Effects.Intensity) PlayCheck.Fail("Particle setting");
+            g.AdjustSetting(4,-1);
+            Pick(OptionLabels.Length);
+            if (g._page != Page.Pause || g._arena.Effects.Intensity != original ||
+                g._battle.time != before) PlayCheck.Fail("Restore particle setting");
             Pick(3);
             yield return wait;
             Pick(0);

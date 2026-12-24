@@ -25,7 +25,6 @@ namespace Tide
         private const float BeltButtonH = 38f;
 
         private const float PinFlashDuration = 0.2f;
-        private const float ArcDuration = 0.32f;
 
         private static readonly Vector2 LauncherPivot = new Vector2(186f, 22f);
         private static readonly Rect LauncherRect = new Rect(172f, 12f, 28f, 36f);
@@ -72,14 +71,6 @@ namespace Tide
             public Color col;
         }
 
-        private struct Arc
-        {
-            public bool active;
-            public int team;
-            public Vector2 p0, p1, p2;
-            public float age, life, width, seed;
-        }
-
         private struct PipePath
         {
             public Vector2[] pts;
@@ -87,6 +78,7 @@ namespace Tide
             public float totalLen;
         }
 
+        private readonly Texture2D _sky;
         private Texture2D _boardTex;
         private Texture2D _launcherTex;
         private Texture2D _pegTex;
@@ -95,6 +87,7 @@ namespace Tide
         private Texture2D _glowTex;
         private Texture2D _ringTex;
         private Texture2D _starTex;
+        private Texture2D _accretionTex;
         private Texture2D _trailTex;
         private Texture2D _wispTex;
         private Texture2D _sparkTex;
@@ -103,16 +96,19 @@ namespace Tide
         private readonly PipePath[] _pipePaths;
         private readonly Spark[] _sparks;
         private readonly Ring[] _rings;
-        private readonly Arc[] _arcs;
         private int _sparkCursor;
         private int _ringCursor;
-        private int _arcCursor;
 
         private readonly Dictionary<double, string> _labelCache = new(128);
         private GUIStyle _labelStyle, _skillStyle;
         private static readonly string[] Units = { "", "K", "M", "B", "T" };
         private readonly Font _font;
         private static readonly string[] SkillNames = { "风暴", "机枪", "护盾", "大球", "狙击" };
+        private static readonly Color[] SkillInk =
+        {
+            new Color(.58f,.77f,1), new Color(1,.72f,.37f), new Color(.34f,.98f,.87f),
+            new Color(.80f,.62f,1), new Color(1,.51f,.67f)
+        };
         private readonly GUIContent _measure = new GUIContent();
         private float _lastTime;
         private float _windTime;
@@ -120,18 +116,20 @@ namespace Tide
         private const uint InitialFxSeed = 0x5A17C93Du;
         private uint _rng = InitialFxSeed;
         private bool _disposed;
+        internal float Intensity { get; set; } = 1f;
 
         public PinView(Font font = null)
         {
             _font = font;
+            _sky = Resources.Load<Texture2D>("EclipseSky");
             _sparks = new Spark[192];
             _rings = new Ring[32];
-            _arcs = new Arc[24];
             _pipePaths = BuildPipePaths();
 
             _glowTex = BuildGlowTex(64);
             _ringTex = BuildRingTex(64);
             _starTex = BuildStarTex(64);
+            _accretionTex = BuildAccretionTex();
             _trailTex = BuildTrailTex(128, 48);
             _wispTex = BuildWispTex(64, 128);
             _sparkTex = BuildSparkTex(48, 12);
@@ -158,8 +156,7 @@ namespace Tide
         {
             Array.Clear(_sparks, 0, _sparks.Length);
             Array.Clear(_rings, 0, _rings.Length);
-            Array.Clear(_arcs, 0, _arcs.Length);
-            _sparkCursor = _ringCursor = _arcCursor = 0;
+            _sparkCursor = _ringCursor = 0;
             _rng = InitialFxSeed;
             _hasTime = false;
         }
@@ -174,7 +171,7 @@ namespace Tide
                 float d = time - _lastTime;
                 if (d > 0f)
                 {
-                    dt = Mathf.Min(.05f, d);
+                    dt = d;
                     // Integrate the change in speed so rising wind never jumps in phase.
                     _windTime += d * Mathf.Lerp(1f, 1.55f, table.WindProgress);
                 }
@@ -194,8 +191,11 @@ namespace Tide
 
             try
             {
+                GUI.color = new Color(.91f,.93f,1);
+                GUI.DrawTextureWithTexCoords(BoardRect,_sky,new Rect(.002f,.046f,.41f,.94f));
                 GUI.color = Color.white;
                 GUI.DrawTexture(BoardRect, _boardTex);
+                DrawConstellations(time);
                 DrawWindWisps(_windTime, table.WindProgress);
                 DrawBelt(table.offset);
                 DrawPipeLights(table.pipes);
@@ -217,7 +217,7 @@ namespace Tide
                 DrawBallLabels(table.balls, savedMatrix);
 
                 // 11. Curved glowing energy arcs to arena turrets (only element drawn past x=372).
-                DrawArcs(savedMatrix, time);
+                DrawArcs(table, savedMatrix, time);
             }
             finally
             {
@@ -278,26 +278,22 @@ namespace Tide
             }
         }
 
-        public void Redeem(int team, Skill skill, double amount, Vector2 p)
+        private static float Magnitude(double amount) =>
+            Mathf.Clamp01((float)((Math.Log(amount, 2.0) - 4.0) / 25.0));
+
+        internal void Land(PinTable.SkillFlight flight)
         {
             if (_disposed) return;
-            int t = ClampTeam(team);
-            Color main = TeamMain[t];
-            Color bright = TeamBright[t];
+            Color main = TeamMain[flight.team];
+            Color bright = TeamBright[flight.team];
+            float mag = Magnitude(flight.amount);
+            Vector2 origin = flight.point;
 
-            float mag = 0.2f;
-            if (amount > 16.0 && !double.IsNaN(amount) && !double.IsInfinity(amount))
-            {
-                mag = Mathf.Clamp01((float)((Math.Log(amount, 2.0) - 4.0) / 25.0));
-            }
-
-            Vector2 origin = new Vector2(Mathf.Clamp(p.x, LeftWall + 2f, RightWall - 2f), Mathf.Clamp(p.y, 16f, 430f));
-
-            // Bonus burst sparks & floor rings at redemption site.
+            // Mark the landing immediately, while the skill is still in flight.
             SpawnRing(origin, 4f, 28f + 16f * mag, 0.30f, new Color(bright.r, bright.g, bright.b, 0.95f));
             SpawnRing(origin, 2f, 18f + 10f * mag, 0.22f, new Color(1f, 1f, 1f, 0.75f));
 
-            int sparkCount = 6 + (int)(mag * 4f);
+            int sparkCount = Mathf.CeilToInt((11 + (int)(mag * 10f))*Intensity);
             for (int i = 0; i < sparkCount; i++)
             {
                 float a = RandRange(-Mathf.PI * 0.96f, -Mathf.PI * 0.04f);
@@ -306,29 +302,9 @@ namespace Tide
                 int m = i % 3;
                 if (m == 0) c = Color.Lerp(bright, Color.white, 0.55f);
                 else if (m == 1) c = main;
-                else c = Color.Lerp(main, Color.white, 0.25f);
+                else c = SkillInk[(int)flight.skill];
                 SpawnSpark(origin, new Vector2(Mathf.Cos(a) * sp, Mathf.Sin(a) * sp), RandRange(0.24f, 0.44f), RandRange(1.6f, 3.2f), 3.8f, c);
             }
-
-            // Curved color energy arc lasting exactly 0.32s to corresponding arena turret.
-            Vector2 target = ArenaView.ToCanvas(Battle.Corners[t]);
-            float mx = (origin.x + target.x) * 0.5f;
-            float my = (origin.y + target.y) * 0.5f;
-            float bowX = ((t & 1) == 0 ? -42f : 28f) + RandRange(-22f, 22f);
-            float bowY = ((t & 2) == 0 ? -56f : 28f) + RandRange(-18f, 18f);
-            Vector2 ctrl = new Vector2(Mathf.Clamp(mx + bowX, 26f, 826f), Mathf.Clamp(my + bowY, 22f, 458f));
-
-            ref Arc arc = ref _arcs[_arcCursor];
-            _arcCursor = (_arcCursor + 1) % _arcs.Length;
-            arc.active = true;
-            arc.team = t;
-            arc.p0 = origin;
-            arc.p1 = ctrl;
-            arc.p2 = target;
-            arc.age = 0f;
-            arc.life = ArcDuration;
-            arc.width = 1.1f + mag * .6f;
-            arc.seed = RandRange(0f, 100f);
         }
 
         public void Dispose()
@@ -342,6 +318,7 @@ namespace Tide
             DestroyTex(ref _glowTex);
             DestroyTex(ref _ringTex);
             DestroyTex(ref _starTex);
+            DestroyTex(ref _accretionTex);
             DestroyTex(ref _trailTex);
             DestroyTex(ref _wispTex);
             DestroyTex(ref _sparkTex);
@@ -378,7 +355,7 @@ namespace Tide
                 richText = false
             };
             _labelStyle.normal.textColor = Color.white;
-            _skillStyle = new GUIStyle(_labelStyle) { font = _font, fontSize = 9 };
+            _skillStyle = new GUIStyle(_labelStyle) { font = _font, fontSize = 18 };
         }
 
         private void StepFx(float dt)
@@ -407,12 +384,30 @@ namespace Tide
                 _rings[i].age += dt;
                 if (_rings[i].age >= _rings[i].life) _rings[i].active = false;
             }
+        }
 
-            for (int i = 0; i < _arcs.Length; i++)
+        private void DrawConstellations(float time)
+        {
+            // Pin positions stay fixed. Only the small dust above the glass moves.
+            for (int i = 0; i < 38; i++)
             {
-                if (!_arcs[i].active) continue;
-                _arcs[i].age += dt;
-                if (_arcs[i].age >= _arcs[i].life) _arcs[i].active = false;
+                float x = 29 + Mathf.Repeat(i*133.13f + time*(.48f+i%4), 313);
+                float y = 35 + Mathf.Repeat(i*53.63f + 3*Mathf.Sin(time*.52f + i), 375);
+                float flicker = .5f + .5f*Mathf.Sin(i*14.1f + time*(1.1f + i%4*.48f));
+                float r = (1.7f + (i%7 == 0 ? 4f : 1.6f))*flicker;
+                GUI.color = new Color(.71f,.89f,1,.53f*flicker*flicker);
+                GUI.DrawTexture(new Rect(x-r,y-r,2*r,2*r),_starTex);
+            }
+
+            foreach (var slot in PinTable.Slots)
+            {
+                Color c = SlotColor(slot.multiplier);
+                float light = .54f + .16f * Mathf.Sin(time*2.4f + slot.multiplier);
+                Vector2 p = slot.mouth;
+                GUI.color = new Color(c.r,c.g,c.b,.41f*light);
+                GUI.DrawTexture(new Rect(p.x-18,p.y-7,36,30),_glowTex);
+                GUI.color = new Color(c.r,c.g,c.b,light);
+                GUI.DrawTexture(new Rect(slot.tip.x-9,slot.tip.y-9,18,18),_starTex);
             }
         }
 
@@ -425,6 +420,26 @@ namespace Tide
             GUI.DrawTexture(new Rect(center - 1.35f*half, top, 2.7f*half, 1.16f*height), _glowTex);
             GUI.color = new Color(.46f, .82f, 1f, .14f * glow);
             GUI.DrawTexture(new Rect(center - half, top + .42f*height, 2f*half, .62f*height), _glowTex);
+            // A foreshortened pulse travels up through the cushion. The
+            // ascending particles fan out with the actual strength of the lift.
+            float source = top + height*.86f;
+            for (int i=0; i<3; ++i)
+            {
+                float u = Mathf.Repeat(time*.76f+i/3f,1);
+                float radius = half*(.34f+.55f*u);
+                float y = source - 19*u*u;
+                GUI.color = new Color(.28f,.79f,1,.41f*(1-u)*glow);
+                GUI.DrawTexture(new Rect(center-radius,y-radius*.19f,2*radius,radius*.38f),_ringTex);
+            }
+            for (int i=0; i<34*Intensity; ++i)
+            {
+                float u = Mathf.Repeat(i*.618034f+time*(.69f+.086f*(i%6)),1);
+                float x = center + half*(.31f+.50f*u)*Mathf.Sin(i*14.966f + .75f*u);
+                float y = source - height*(.52f+.35f*strength)*u*u;
+                float size = i%5 == 0 ? 4.6f : 2.5f;
+                GUI.color = new Color(.49f,.86f,1,3.5f*u*(1-u)*glow);
+                GUI.DrawTexture(new Rect(x-size*.46f,y-size,size*.92f,size*2),_starTex);
+            }
 
             // 9 curving upward-drifting translucent wind wisps fanning slightly outward.
             Matrix4x4 baseM = GUI.matrix;
@@ -454,7 +469,11 @@ namespace Tide
 
         private void DrawBelt(float offset)
         {
-            GUI.BeginGroup(new Rect(BeltClipLeft,420,BeltPeriod,42));
+            // Scale the clip rectangle and its contents together to keep the
+            // label glyphs sharp at large window sizes, including wraparound.
+            Matrix4x4 m = GUI.matrix;
+            GUI.matrix = m * Matrix4x4.Scale(new Vector3(.5f,.5f,1));
+            GUI.BeginGroup(new Rect(BeltClipLeft*2,840,BeltPeriod*2,84));
             try
             {
                 for (int i = 0; i < PinTable.belt.Length; i++)
@@ -466,8 +485,7 @@ namespace Tide
                     if (x > BeltPeriod-BeltButtonW/2) DrawTile(x-BeltPeriod,skill);
                 }
             }
-            finally { GUI.EndGroup(); }
-            Matrix4x4 m = GUI.matrix;
+            finally { GUI.EndGroup(); GUI.matrix = m; }
             GUI.color = Color.white;
             GUI.DrawTexture(new Rect(BeltClipLeft,420,10,42),_edgeFadeTex);
             GUI.matrix = TideGui.Rotated(m,180,new Vector2(BeltClipRight-5,441));
@@ -478,9 +496,9 @@ namespace Tide
         private void DrawTile(float x, int skill)
         {
             GUI.color = Color.white;
-            GUI.DrawTexture(new Rect(x-BeltButtonW*.5f,2,BeltButtonW,38),_skillTex[skill]);
-            GUI.color = new Color(.80f,.90f,.97f);
-            GUI.Label(new Rect(x-24,4,48,13),SkillNames[skill],_skillStyle);
+            GUI.DrawTexture(new Rect(2*x-BeltButtonW,4,BeltButtonW*2,76),_skillTex[skill]);
+            GUI.color = Color.Lerp(SkillInk[skill],Color.white,.74f);
+            GUI.Label(new Rect(2*x-48,8,96,26),SkillNames[skill],_skillStyle);
         }
 
         private void DrawPipeLights(List<PipeLight> pipes)
@@ -596,10 +614,42 @@ namespace Tide
                 float wInner = m.radius * 1.24f;
                 GUI.color = new Color(bright.r, bright.g, bright.b, alpha * .47f);
                 GUI.DrawTexture(new Rect(m.p.x - drawnLen * .82f, m.p.y - wInner * .5f, drawnLen * .82f, wInner), _trailTex);
+                // Traces of stardust peel away on faster rolls. Keep all
+                // fragments behind the marble, away from the value label.
+                if (drawnLen > m.radius*1.75f && drawnLen > 10)
+                {
+                    bool heavy = m.IsHeavy;
+                    for (int j = 0; j < (heavy ? 12 : 5)*Intensity; ++j)
+                    {
+                        float age = Mathf.Repeat(.37f*j + _lastTime*2.35f + t*.12f,1);
+                        float px = m.p.x - Mathf.Lerp(m.radius*.78f,drawnLen,age);
+                        float py = m.p.y + (j%2 == 0 ? 1 : -1)*m.radius*(.55f + .54f*age);
+                        if (heavy)
+                        {
+                            // Hot streaks fan out along the local axis of the trail.
+                            py += m.radius*.31f*Mathf.Sin(j*2.4f + 6f*age);
+                            float half = 3f + 5f*(1f-age);
+                            GUI.color = new Color(1f,.85f,.52f,alpha*(1-age));
+                            GUI.DrawTexture(new Rect(px-half,py-1,2*half,2),_sparkTex);
+                            continue;
+                        }
+                        float size = 1.2f + 2.3f*age;
+                        GUI.color = new Color(bright.r,bright.g,bright.b,alpha*(1-age));
+                        GUI.DrawTexture(new Rect(px-size,py-size*.5f,2*size,size),_starTex);
+                    }
+                }
             }
             GUI.matrix = baseM;
 
-            // Pass 2: Rich jewel glass marbles.
+            // Render every disc behind every marble, even on a crowded table.
+            for (int i = 0; i < balls.Count; ++i)
+            {
+                Marble m = balls[i];
+                if (m != null && m.IsHeavy) DrawAccretion(m, baseM);
+            }
+            GUI.matrix = baseM;
+
+            // Rich jewel glass marbles.
             for (int i = 0; i < balls.Count; i++)
             {
                 Marble m = balls[i];
@@ -615,6 +665,39 @@ namespace Tide
             }
         }
 
+        // Semi-axes in marble radii, shared by the baked disc and moving stars.
+        private const float DiscA = 1.72f, DiscB = 1.03f;
+
+        private void DrawAccretion(Marble m, Matrix4x4 baseM)
+        {
+            float r = m.radius;
+            Vector2 p = m.p;
+            // The simulation clock freezes on pause. Never index phases by list
+            // order since other marbles may disappear into a pipe at any time.
+            float phase = _lastTime * 8f + m.team * 1.9f + (r - 13f) * 2.8f;
+            float tilt = -26f + 12f * Mathf.Sin(phase * .23f);
+            GUI.matrix = TideGui.Rotated(baseM, tilt, p);
+            GUI.color = new Color(1,1,1,.45f + Intensity*(.47f + .08f*Mathf.Sin(phase)));
+            GUI.DrawTexture(new Rect(p.x-2.25f*r,p.y-1.5f*r,4.5f*r,3*r),_accretionTex);
+
+            // Two orbiting knots with a short train of molten fragments.
+            int fragments = Mathf.CeilToInt(4*Intensity);
+            for (int i = 0; i < 2; ++i)
+            {
+                float head = phase + i*Mathf.PI;
+                for (int j = fragments; j >= 0; --j)
+                {
+                    float u = 1f - j/(fragments+1f);
+                    float a = head - .16f*j;
+                    float x = p.x + r*DiscA*Mathf.Cos(a);
+                    float y = p.y + r*DiscB*Mathf.Sin(a);
+                    float size = j == 0 ? r*(.44f + .27f*Intensity) : r*.32f*u;
+                    GUI.color = new Color(1f,.76f+.24f*u,.31f+.57f*u,u*(.45f+.55f*Intensity));
+                    GUI.DrawTexture(new Rect(x-size,y-size,2*size,2*size),_starTex);
+                }
+            }
+        }
+
         private void DrawRings()
         {
             for (int i = 0; i < _rings.Length; i++)
@@ -624,7 +707,7 @@ namespace Tide
                 float u = rg.age / rg.life;
                 float ease = 1f - (1f - u) * (1f - u);
                 float r = rg.r0 + (rg.r1 - rg.r0) * ease;
-                float a = rg.col.a * (1f - u);
+                float a = rg.col.a * (1f - u) * Intensity;
                 GUI.color = new Color(rg.col.r, rg.col.g, rg.col.b, a);
                 GUI.DrawTexture(new Rect(rg.p.x - r, rg.p.y - r, r * 2f, r * 2f), _ringTex);
             }
@@ -639,7 +722,7 @@ namespace Tide
                 if (!sp.active) continue;
                 float u = sp.age / sp.life;
                 float alpha = (1f - u);
-                alpha *= alpha;
+                alpha *= alpha*Intensity;
 
                 float speed = sp.v.magnitude;
                 float len = Mathf.Clamp(speed * 0.055f + sp.size * 1.6f, 3.2f, 14f);
@@ -661,9 +744,12 @@ namespace Tide
             {
                 Marble m = balls[i];
                 if (m == null) continue;
-                _measure.text = FormatCompact(m.value);
+                string label = FormatCompact(m.value);
+                _measure.text = label;
                 Vector2 size = _labelStyle.CalcSize(_measure);
                 float scale = Mathf.Min(.58f, 1.84f * m.radius / Mathf.Max(1f, size.x));
+                // Match the displayed abbreviations of 2,048 and 1,048,576.
+                if (label == "2K" || label == "1M") scale *= .80f;
                 GUI.matrix = baseM * Matrix4x4.TRS(m.p, Quaternion.identity, new Vector3(scale, scale, 1f));
                 GUI.color = Color.white;
                 GUI.Label(new Rect(-.5f * size, size), _measure, _labelStyle);
@@ -671,80 +757,64 @@ namespace Tide
             GUI.matrix = baseM;
         }
 
-        private void DrawArcs(Matrix4x4 baseM, float time)
+        // Read the actual transfers, so even a seek into the middle of a
+        // flight shows the pulse at the right point. Its arrival is the cast.
+        private void DrawArcs(PinTable table, Matrix4x4 baseM, float time)
         {
-            const int Segments = 20;
-            for (int i = 0; i < _arcs.Length; i++)
+            const int segments = 12;
+            var flights = table.Flights;
+            for (int i = 0; i < flights.Count; ++i)
             {
-                ref Arc arc = ref _arcs[i];
-                if (!arc.active) continue;
+                var flight = flights[i];
+                int team = flight.team;
+                float u = Mathf.Clamp01(table.Progress(flight));
+                float seed = flight.point.x + (float)flight.start;
+                float mag = Magnitude(flight.amount);
+                Vector2 origin = flight.point;
+                Vector2 target = ArenaView.ToCanvas(Battle.Corners[team]);
+                // Lift clear of the moving belt even on the short route to blue.
+                Vector2 ctrl = (origin + target) * .5f +
+                    new Vector2(((team & 1) == 0 ? -42f : 28f) + 21f*Mathf.Cos(seed),
+                        -100f + 30f*Mathf.Sin(seed));
+                Color main = TeamMain[team];
+                Color bright = TeamBright[team];
+                Color skill = SkillInk[(int)flight.skill];
+                float width = 1.65f + .9f*mag;
+                float head = u*(.75f + .25f*u);
+                float tail = Mathf.Max(0, head - .24f);
+                Vector2 prev = EvalQuad(origin, ctrl, target, tail);
 
-                float u = Mathf.Clamp01(arc.age / arc.life);
-                float env = u < 0.16f ? (u / 0.16f) : Mathf.Pow(1f - (u - 0.16f) / 0.84f, 1.35f);
-                float headT = Mathf.Clamp01(u * 1.48f);
-
-                Color main = TeamMain[arc.team];
-                Color bright = TeamBright[arc.team];
-
-                Vector2 prev = EvalQuad(arc.p0, arc.p1, arc.p2, 0f);
-                for (int s = 1; s <= Segments; s++)
+                // A short bright wake instead of a line across the entire arena.
+                for (int s = 1; s <= segments; ++s)
                 {
-                    float t = s / (float)Segments;
-                    if (t > headT + 0.04f) break;
-                    Vector2 curr = EvalQuad(arc.p0, arc.p1, arc.p2, t);
-
-                    // Subtle electric lateral jitter for energy wire liveliness.
-                    float envSin = Mathf.Sin(t * Mathf.PI);
-                    float wob = Mathf.Sin(t * 21f + time * 38f + arc.seed) * .8f * envSin * (1f - u * 0.5f);
-                    Vector2 segD = curr - prev;
-                    float segLen = segD.magnitude;
-                    if (segLen < 0.5f) { prev = curr; continue; }
-
-                    Vector2 n = new Vector2(-segD.y / segLen, segD.x / segLen);
-                    Vector2 drawCurr = curr + n * wob;
-                    Vector2 d = drawCurr - prev;
+                    float q = s / (float)segments;
+                    float t = Mathf.Lerp(tail, head, q);
+                    Vector2 curr = EvalQuad(origin, ctrl, target, t);
+                    curr.y += 1.25f * Mathf.Sin(t*46f + time*27f + seed) * (1f-q);
+                    Vector2 d = curr - prev;
                     float len = d.magnitude;
-                    float ang = Mathf.Atan2(d.y, d.x) * Mathf.Rad2Deg;
-                    float segFade = env * (0.45f + 0.55f * Mathf.Clamp01(1f - Mathf.Abs(t - headT) * 1.15f));
-
-                    GUI.matrix = TideGui.Rotated(baseM, ang, prev);
-
-                    // Outer luminous team-colored wire glow.
-                    float ow = arc.width * (2.6f - 0.8f * t);
-                    GUI.color = new Color(main.r, main.g, main.b, 0.31f * segFade);
-                    GUI.DrawTexture(new Rect(prev.x - 1.5f, prev.y - ow * 0.5f, len + 3.0f, ow), _sparkTex);
-
-                    // Crisp bright inner core filament.
-                    float iw = arc.width * (0.85f - 0.25f * t);
-                    GUI.color = new Color(
-                        Mathf.Lerp(bright.r, 1f, 0.58f),
-                        Mathf.Lerp(bright.g, 1f, 0.58f),
-                        Mathf.Lerp(bright.b, 1f, 0.58f),
-                        0.63f * segFade);
-                    GUI.DrawTexture(new Rect(prev.x - 1f, prev.y - iw * 0.5f, len + 2f, iw), _sparkTex);
-
-                    prev = drawCurr;
+                    if (len < .1f) continue;
+                    float ang = Mathf.Atan2(d.y,d.x) * Mathf.Rad2Deg;
+                    GUI.matrix = TideGui.Rotated(baseM,ang,prev);
+                    float fade = q*q*Intensity;
+                    float w = width * (1.5f + 2.4f*q);
+                    GUI.color = new Color(main.r,main.g,main.b,.86f*fade);
+                    GUI.DrawTexture(new Rect(prev.x-2,prev.y-w*.5f,len+4,w),_sparkTex);
+                    GUI.color = new Color(bright.r,bright.g,bright.b,fade);
+                    GUI.DrawTexture(new Rect(prev.x-1,prev.y-width*.5f,len+2,width),_sparkTex);
+                    prev = curr;
                 }
                 GUI.matrix = baseM;
 
-                // Bright racing energy head bead.
-                Vector2 headPos = EvalQuad(arc.p0, arc.p1, arc.p2, headT);
-                float hs = (7f + arc.width * 1.9f) * env;
-                GUI.color = new Color(main.r, main.g, main.b, 0.72f * env);
-                GUI.DrawTexture(new Rect(headPos.x - hs * 1.3f, headPos.y - hs * 1.3f, hs * 2.6f, hs * 2.6f), _glowTex);
-                GUI.color = new Color(1f, 1f, 1f, 0.95f * env);
-                GUI.DrawTexture(new Rect(headPos.x - hs * 0.52f, headPos.y - hs * 0.52f, hs * 1.04f, hs * 1.04f), _glowTex);
-
-                // Turret arrival flare when pulse lands.
-                if (u > 0.55f)
-                {
-                    float fu = (u - 0.55f) / 0.45f;
-                    float fr = 12f + 22f * fu;
-                    GUI.color = new Color(bright.r, bright.g, bright.b, 0.85f * (1f - fu));
-                    GUI.DrawTexture(new Rect(arc.p2.x - fr, arc.p2.y - fr, fr * 2f, fr * 2f), _ringTex);
-                    GUI.color = new Color(1f, 1f, 1f, 0.72f * (1f - fu));
-                    GUI.DrawTexture(new Rect(arc.p2.x - 11f, arc.p2.y - 11f, 22f, 22f), _starTex);
-                }
+                Vector2 p = EvalQuad(origin,ctrl,target,head);
+                float r = (9f + 5f*mag + 1.25f*Mathf.Sin(time*19f+seed))*(.75f+.25f*Intensity);
+                GUI.color = main;
+                GUI.DrawTexture(new Rect(p.x-1.55f*r,p.y-1.55f*r,3.1f*r,3.1f*r),_glowTex);
+                GUI.color = skill;
+                GUI.DrawTexture(new Rect(p.x-r,p.y-r,2*r,2*r),_starTex);
+                GUI.color = Color.white;
+                GUI.DrawTexture(new Rect(p.x-.56f*r,p.y-.56f*r,1.12f*r,1.12f*r),_starTex);
+                GUI.DrawTexture(new Rect(p.x-.32f*r,p.y-.32f*r,.64f*r,.64f*r),_glowTex);
             }
         }
 
@@ -761,7 +831,10 @@ namespace Tide
             return tex;
         }
 
-        // Faint guides follow the collision geometry and the exact return paths.
+        static Color SlotColor(int multiplier) => multiplier == 8 ? new Color(1,.74f,.34f)
+            : multiplier == 4 ? new Color(.75f,.56f,1) : new Color(.35f,.86f,1);
+
+        // Translucent glass, with opaque hardware following the physics rails.
         private static Texture2D BuildBoardTex(PipePath[] paths)
         {
             const int w = BoardTexW, h = BoardTexH;
@@ -770,17 +843,23 @@ namespace Tide
             for (int ix=0; ix<w; ix++)
             {
                 float x=(ix+.5f)/Scale, y=(iy+.5f)/Scale;
-                float dx=(x-186)/186, dy=(y-206)/262;
-                float light = Mathf.Clamp01(1 - .64f*dx*dx - dy*dy);
-                Color32 c = new Color32(5,12,24,255);
-                c = BlendRgb(c,9,30,50,light);
-                float grid = Mathf.Min(Mathf.Abs(Mathf.Repeat(x-18,48)-24),Mathf.Abs(Mathf.Repeat(y+24,48)-24));
-                if (grid < .48f) c = BlendRgb(c,80,134,159,(.48f-grid)*.16f);
+                float dx=(x-186)/186, dy=(y-208)/262;
                 float edge = Mathf.Min(x-LeftWall,RightWall-x);
-                if (edge < 0 || y < TopWall || y > 420) c = BlendRgb(c,3,9,18,.68f);
-                if (Mathf.Abs(edge) < .55f) c = BlendRgb(c,95,149,169,.39f);
-                if (Mathf.Abs(y-TopWall) < .42f && edge>0 && x%8 < 4) c=BlendRgb(c,126,176,196,.34f);
-                if (y >= 420 && edge>=0) c = BlendRgb(c,9,20,32,.75f);
+                float light = Mathf.Clamp01(1 - .64f*dx*dx - dy*dy);
+                Color32 c = new Color32(8,20,47,ClampByte(84 + 34*light));
+                if (edge < 0 || y < TopWall || y >= 420)
+                {
+                    float gloss = Mathf.Clamp01(1-Mathf.Abs(edge+5)*.24f);
+                    c = new Color32(7,13,30,234);
+                    c = BlendRgb(c,40,70,110,.58f*gloss);
+                    if (edge < -16 && y%16 < .65f) c=BlendRgb(c,116,167,201,.49f);
+                    if (y>462 && Mathf.Abs(y-469)<.37f && Mathf.Abs(x-186)<111) c=BlendRgb(c,181,157,107,.48f);
+                    if (y>462 && Mathf.Abs(y-469)+Mathf.Abs(x-186)*.48f<2.5f) c=BlendRgb(c,242,210,137,.92f);
+                }
+                if (Mathf.Abs(edge) < 1.5f) c = BlendRgb(c,77,139,203,.46f);
+                if (Mathf.Abs(edge) < .34f) c = BlendRgb(c,168,226,255,.82f);
+                if (Mathf.Abs(y-TopWall) < .42f && edge>0 && x%8 < 4) c=BlendRgb(c,121,181,224,.51f);
+                if (Mathf.Abs(y-420)<.52f && edge>0) c=BlendRgb(c,111,179,229,.72f);
                 pixels[(h-iy-1)*w+ix]=c;
             }
 
@@ -803,20 +882,38 @@ namespace Tide
             foreach (PipePath path in paths)
             {
                 for (int j=1;j<path.pts.Length;j++)
-                    Stroke(path.pts[j-1],path.pts[j],.54f,new Color(.085f,.19f,.25f,.68f));
+                {
+                    Stroke(path.pts[j-1],path.pts[j],1.24f,new Color(.10f,.17f,.27f,.90f));
+                    Stroke(path.pts[j-1],path.pts[j],.36f,new Color(.31f,.61f,.84f,.61f));
+                }
             }
 
             foreach (var slot in PinTable.Slots)
             {
                 Vector2 a=slot.tip, b=slot.foot;
-                Stroke(a,b,2.75f,new Color(.36f,.55f,.65f,.86f));
-                Stroke(a,b,2.05f,new Color(.079f,.17f,.235f));
-                Stroke(a+Vector2.up*1.5f,a+Vector2.up*8,.52f,new Color(.56f,.92f,1,.68f));
+                Color tint=SlotColor(slot.multiplier);
+                GetBounds(slot.left,a.y-3,slot.right,b.y,w,h,out int l,out int r,out int t,out int bot);
+                for(int py=t;py<=bot;py++)
+                for(int px=l;px<=r;px++)
+                {
+                    float x=(px+.5f)/Scale, y=(py+.5f)/Scale;
+                    float u=Mathf.InverseLerp(a.y-3,b.y,y);
+                    if (y>Mathf.Lerp(slot.foot.y,slot.outerFoot.y,Mathf.InverseLerp(b.x,slot.outerFoot.x,x))) continue;
+                    int at=(h-py-1)*w+px;
+                    float glow=Mathf.Clamp01(1 - Mathf.Abs(y-slot.mouth.y-8)/14);
+                    Color32 c=BlendRgb(pixels[at],3,8,26,.83f*Mathf.SmoothStep(0,1,u*2));
+                    pixels[at]=BlendRgb(c,tint.r*255,tint.g*255,tint.b*255,u*(.15f+.22f*glow*glow));
+                }
+                Stroke(a,b,2.68f,Color.Lerp(tint,Color.white,.14f));
+                Stroke(a,b,2.03f,new Color(.04f,.083f,.16f));
+                Stroke(a+Vector2.left*.76f,b+Vector2.left*.76f,.46f,new Color(.33f,.49f,.68f,.73f));
+                Stroke(a+Vector2.up*.5f,a+Vector2.up*9,.95f,tint);
+                Stroke(a,a,1.6f,Color.white);
 
                 Vector2 center=slot.mouth;
                 float halfWidth=(slot.right-slot.left)*.34f;
                 Vector2 left=new Vector2(center.x-halfWidth,center.y+8);
-                Stroke(left,left+Vector2.right*(2*halfWidth),.68f,new Color(.25f,.64f,.75f,.68f));
+                Stroke(left,left+Vector2.right*(2*halfWidth),.67f,tint);
                 GetBounds(center.x-14,center.y-10,center.x+14,center.y+10,w,h,
                     out int x0,out int x1,out int y0,out int y1);
                 for (int py=y0;py<=y1;py++)
@@ -825,11 +922,11 @@ namespace Tide
                     float x=(px+.5f)/Scale-center.x, y=(py+.5f)/Scale-center.y;
                     float gd=EvalMultiplierGlyphDist(x*.80f,y*.80f,slot.multiplier);
                     int at=(h-py-1)*w+px;
-                    pixels[at]=BlendRgb(pixels[at],211,239,251,(.88f-gd)*3f);
+                    pixels[at]=BlendRgb(pixels[at],165+90*tint.r,165+90*tint.g,165+90*tint.b,(.88f-gd)*3f);
                 }
             }
             foreach (var slot in PinTable.Slots)
-                Stroke(slot.outerFoot,slot.foot,1.1f,new Color(.22f,.4f,.51f));
+                Stroke(slot.outerFoot,slot.foot,.74f,SlotColor(slot.multiplier));
             return BakeTexture(w,h,pixels);
         }
 
@@ -887,11 +984,15 @@ namespace Tide
             {
                 float dx=(x+.5f)/Scale-10, dy=(y+.5f)/Scale-10;
                 float r=Mathf.Sqrt(dx*dx+dy*dy);
-                Color c=Color.Lerp(new Color(.23f,.29f,.34f),new Color(.73f,.82f,.87f),
-                    Mathf.Clamp01(.40f-.10f*dx+.12f*dy));
-                float glint = Mathf.Exp(-((dx+.85f)*(dx+.85f)+(dy-.85f)*(dy-.85f))*1.8f);
-                c = Color.Lerp(c,Color.white,.52f*glint);
-                c.a=Mathf.Clamp01(3.2f-r);
+                Color c=Color.Lerp(new Color(.045f,.14f,.25f),new Color(.75f,.91f,1),
+                    Mathf.Clamp01(.42f-.10f*dx+.14f*dy));
+                float glint = Mathf.Exp(-((dx+.85f)*(dx+.85f)+(dy-.85f)*(dy-.85f))*1.4f);
+                c = Color.Lerp(c,Color.white,.97f*glint);
+                if (r > 2.45f) c = new Color(.02f,.05f,.13f);
+                if (r > 3.18f) c = Color.Lerp(new Color(.18f,.45f,.70f),new Color(.85f,.97f,1),
+                    Mathf.Clamp01(.46f-.11f*dx+.1f*dy));
+                if (r > 4.08f) c = new Color(.27f,.69f,1);
+                c.a=Mathf.Clamp01(1-(r-3.73f)*2f) + .29f*Mathf.Clamp01((9-r)*.2f);
                 pixels[y*size+x]=c;
             }
             return BakeTexture(size,size,pixels);
@@ -906,10 +1007,15 @@ namespace Tide
                 float dx=(x+.5f)/Scale-14, dy=(y+.5f)/Scale-10;
                 float r=Mathf.Sqrt(dx*dx+dy*dy);
                 float barrel=SdRoundRect(dx,dy,0,7,2.5f,7,1);
-                Color c=Color.Lerp(new Color(.06f,.15f,.22f),new Color(.47f,.74f,.85f),
+                Color c=Color.Lerp(new Color(.06f,.12f,.22f),new Color(.52f,.86f,1),
                     Mathf.Clamp01(1.15f-Mathf.Abs(r-6.7f)));
-                if (r<2.8f || (dy>9 && barrel<0)) c=new Color(.38f,.89f,.96f);
-                c.a=Mathf.Clamp01(.5f-Mathf.Min(r-7.1f,barrel)*3);
+                if (r>7.35f) c=new Color(.65f,.83f,1);
+                if (r>8.1f) c=new Color(.08f,.16f,.27f);
+                if (r<3.75f || (dy>9 && barrel<0)) c=new Color(.25f,.79f,1);
+                if (dy>9 && barrel<-.7f) c=new Color(.05f,.17f,.25f);
+                if (dy>12.4f && barrel<0) c = new Color(1,.82f,.48f);
+                if (r<2.1f) c=Color.white;
+                c.a=Mathf.Clamp01(.5f-Mathf.Min(r-9,barrel)*3);
                 pixels[(h-1-y)*w+x]=c;
             }
             return BakeTexture(w,h,pixels);
@@ -1068,15 +1174,19 @@ namespace Tide
         private static Texture2D BuildSkillTex(int w, int h, Skill skill)
         {
             var px = new Color32[w*h];
+            Color ink = SkillInk[(int)skill];
             for (int y=0;y<h;y++)
             for (int x=0;x<w;x++)
             {
                 float dx=(x+.5f)/Scale-BeltButtonW*.5f, dy=(y+.5f)/Scale-BeltButtonH*.5f;
-                float sd=SdRoundRect(dx,dy,0,0,25,18.5f,2);
-                Color c=Color.Lerp(new Color(.057f,.121f,.176f),new Color(.031f,.072f,.109f),.5f+dy/BeltButtonH);
-                c=Color.Lerp(c,new Color(.17f,.30f,.39f),Mathf.Clamp01(sd+1));
-                float icon=EvalSkillIconAlpha(skill,dx*1.37f,(dy-6.4f)*1.37f);
-                c=Color.Lerp(c,new Color(.53f,.82f,.93f),icon);
+                float sd=Mathf.Max(Mathf.Max(Mathf.Abs(dx)-25,Mathf.Abs(dy)-18.5f),
+                    (Mathf.Abs(dx)+Mathf.Abs(dy)-40.1f)*.7071f);
+                float halo = Mathf.Exp(-.006f*(dx*dx + (dy-8)*(dy-8)));
+                Color c=Color.Lerp(new Color(.022f,.041f,.097f),ink,.069f+.16f*halo);
+                c=Color.Lerp(c,ink,Mathf.Clamp01((sd+.84f)*3)*(.42f+.22f*Mathf.Abs(dx)/25));
+                if (dy>16.8f && Mathf.Abs(dx)<8.6f) c=ink;
+                float icon=EvalSkillIconAlpha(skill,dx*1.17f,(dy-6.1f)*1.17f);
+                c=Color.Lerp(c,Color.Lerp(ink,Color.white,.18f),icon);
                 c.a=Mathf.Clamp01(.5f-sd*Scale);
                 px[(h-y-1)*w+x]=c;
             }
@@ -1234,6 +1344,28 @@ namespace Tide
                     return Mathf.Clamp01((0.30f - d) * 2.6f);
                 }
             }
+        }
+
+        private static Texture2D BuildAccretionTex()
+        {
+            // Bake the corona and luminous filaments once for all teams.
+            const int w = 180, h = 120;
+            var pixels = new Color32[w*h];
+            for (int iy = 0; iy < h; ++iy)
+            for (int ix = 0; ix < w; ++ix)
+            {
+                float x = (ix+.5f-w*.5f)/40f, y = (iy+.5f-h*.5f)/40f;
+                float rim = Mathf.Sqrt(x*x+y*y) - 1.06f;
+                float d = Mathf.Sqrt(x*x/(DiscA*DiscA) + y*y/(DiscB*DiscB)) - 1f;
+                float haze = .54f*Mathf.Exp(-rim*rim*28f) + .62f*Mathf.Exp(-d*d*45f);
+                float core = Mathf.Exp(-d*d*720f) + .78f*Mathf.Exp(-rim*rim*450f);
+                float bands = .78f*Mathf.Exp(-(d+.14f)*(d+.14f)*980f)
+                            + .55f*Mathf.Exp(-(d-.13f)*(d-.13f)*1150f);
+                Color32 c = new Color32(255,105,20,ClampByte(255*haze));
+                c = BlendRgb(c,255,184,64,bands);
+                pixels[iy*w+ix] = BlendRgb(c,255,248,198,core);
+            }
+            return BakeTexture(w,h,pixels);
         }
 
         private static Texture2D BuildGlowTex(int size)
@@ -1574,12 +1706,15 @@ namespace Tide
         private static Color32 BlendRgb(Color32 dst, float r, float g, float b, float alpha)
         {
             float a = Mathf.Clamp01(alpha);
+            if (a <= 0) return dst;
+            float opacity = a + dst.a / 255f * (1-a);
+            a /= opacity;
             float inv = 1f - a;
             return new Color32(
                 ClampByte(dst.r * inv + r * a),
                 ClampByte(dst.g * inv + g * a),
                 ClampByte(dst.b * inv + b * a),
-                255);
+                ClampByte(opacity*255));
         }
 
         private static byte ClampByte(float v)

@@ -50,8 +50,7 @@ namespace Tide
 
         static void CheckGunFront()
         {
-            // The starting round pays for part of the half disk. Stronger rounds
-            // can fill it, but cannot penetrate farther.
+            // Use a flat front to count the actual grid cells inside each hit.
             void CheckRound(double ammo, int expectedArea)
             {
                 var game = new Battle(19) { commander = 0, aimPoint = new Vector2(.9f, .13f) };
@@ -65,6 +64,7 @@ namespace Tide
                 while (game.tick < 10 && game.shots.Count == 0) game.Step(Dt);
                 Require(game.shots.Count == 1, "Expected one test round");
                 Equal(game.shots[0].energy, ammo * .03 / Battle.GunRate, "Gun energy");
+                int radius = (int)Battle.GunCaptureRadius(game.shots[0].energy);
                 game.bases[0].ammo = 0;
                 for (int i = 0; i < 90 && game.shots.Count > 0; ++i) game.Step(Dt);
                 int depth = 0, width = 0, area = 0;
@@ -79,7 +79,7 @@ namespace Tide
                     }
                 }
                 Require(game.shots.Count == 0 && area == expectedArea && width >= depth &&
-                    depth <= Battle.GunCaptureRadius + 1 && width <= Battle.GunCaptureRadius * 2 + 1,
+                    depth <= radius + 1 && width <= radius * 2 + 1,
                     $"Gun front at {ammo} ammo: {area} cells, {width} wide by {depth} deep");
             }
             CheckRound(1200, 0);
@@ -87,22 +87,31 @@ namespace Tide
             CheckRound(9600, 4);
             CheckRound(50000, 20);
             CheckRound(500000, 208);
-            CheckRound(2470000, 415);
-            CheckRound(1e11, 415);
+            CheckRound(2470000, 419);
+            CheckRound(100e6, 561);
+            CheckRound(300e6, 762);
+            CheckRound(500e6, 902);
+            CheckRound(1e9, 1151);
+            CheckRound(3e9, 1699);
+            CheckRound(5e9, 2008);
+            CheckRound(10e9, 2464);
+            CheckRound(1e11, 3655);
+            Require(Battle.GunCaptureRadius(1.25e6 * .8) < Battle.GunCaptureRadius(1.25e6),
+                "Bounce did not reduce gun capture range");
 
             // Even a single foreign tile must consume the round. A later shot
             // can cross the reclaimed tile and advance the next boundary.
             var match = new Battle(19);
             foreach (var b in match.bases) b.ammo = 0;
             Array.Fill(match.cells, 1u);
-            int first = 500*N + 500, next = first + 24;
+            int first = 500*N + 500, next = first + Battle.MaxGunCaptureRadius + 1;
             match.cells[first] = 2;
             match.cells[next] = 0;
             Vector2 start = Center - .006f * Vector2.right;
             void Shoot()
             {
                 Fire(match, 0, Skill.Gun, 1e12, start, Vector2.right);
-                for (int i = 0; i < 4 && match.shots.Count > 0; ++i) match.Step(Dt);
+                for (int i = 0; i < 8 && match.shots.Count > 0; ++i) match.Step(Dt);
                 Require(match.shots.Count == 0, "Gun survived the first foreign tile");
             }
             Shoot();

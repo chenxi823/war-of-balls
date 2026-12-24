@@ -4,7 +4,7 @@ namespace Tide
 {
     public sealed partial class TideGame
     {
-        private Texture2D _cover, _logo, _rail, _litRail, _glint, _shade;
+        private Texture2D _cover, _logo, _rail, _litRail, _glint, _shade, _panorama;
         private readonly Texture2D[] _gems = new Texture2D[4];
         private GUIStyle _letter;
         private static readonly Color Pearl = new Color(.91f, .96f, 1);
@@ -13,13 +13,14 @@ namespace Tide
         private static readonly Color Ink = new Color(.045f, .09f, .17f);
         private static readonly string[] TitleLabels = { "开始游戏", "自动观战", "玩法说明", "游戏设置", "退出游戏" };
         private static readonly string[] PauseLabels = { "继续游戏", "游戏设置", "玩法说明", "返回主菜单" };
-        private static readonly string[] OptionLabels = { "显示模式", "音乐音量", "音效音量", "开局速度" };
+        private static readonly string[] OptionLabels = { "显示模式", "音乐音量", "音效音量", "开局速度", "粒子特效" };
         private static readonly string[] Rates = { "0.5×", "1×", "2×", "4×" };
 
         private void CreateMenuArt()
         {
-            _cover = Resources.Load<Texture2D>("Orbit");
-            _logo = Resources.Load<Texture2D>("StarTideLogo");
+            _cover = Resources.Load<Texture2D>("EclipseCover");
+            _logo = Resources.Load<Texture2D>("EclipseLogo");
+            _panorama = Resources.Load<Texture2D>("EclipseSky");
             _rail = MakeRail(false);
             _litRail = MakeRail(true);
             _glint = new Texture2D(96, 96, TextureFormat.RGBA32, true) { wrapMode = TextureWrapMode.Clamp };
@@ -122,20 +123,34 @@ namespace Tide
             Box(new Rect(x-r,y-r,r*2,r*2),c,_glint);
         }
 
-        private void DrawBackdrop(float ox, float oy)
+        private void DrawBackdrop()
         {
             var screen = new Rect(0,0,Screen.width,Screen.height);
-            if (_battle != null && ox < 3 && oy < 3)
+            if (_battle != null && _panorama)
             {
-                Box(screen,Color.black);
+                GUI.color = new Color(.34f,.43f,.56f);
+                GUI.DrawTexture(screen,_panorama,ScaleMode.ScaleAndCrop,false);
                 return;
             }
             if (_cover)
             {
-                GUI.color = _battle != null ? new Color(.19f,.24f,.32f) : Color.white;
+                GUI.color = Color.white;
                 GUI.DrawTexture(screen, _cover, ScaleMode.ScaleAndCrop);
-                if (_battle == null)
-                    Box(new Rect(0,0,Screen.width*.58f,Screen.height),Fade(Color.white,.52f),_shade);
+                // ScaleAndCrop centres the plate. Track the disc inside the
+                // marble in the same space, even on an ultrawide monitor.
+                float s = Mathf.Max(screen.width/_cover.width,screen.height/_cover.height);
+                Vector2 center = screen.center + s * new Vector2(_cover.width*.251f,-_cover.height*.034f);
+                float clock = Time.unscaledTime;
+                for (int i = 0; i < 38; ++i)
+                {
+                    float u = Mathf.Repeat(.38197f*i + clock*(.085f+.021f*(i%5)),1);
+                    float a = i*2.43f + 2.6f*u + 2*u*u;
+                    float r = (198-122*u)*s;
+                    Vector2 ring = new Vector2(Mathf.Cos(a),Mathf.Sin(a)*(.34f+.08f*(i%5)));
+                    Vector2 pos = center + r*new Vector2(.945f*ring.x+.327f*ring.y,.945f*ring.y-.327f*ring.x);
+                    Spark(pos.x,pos.y,s*(3+i%8),Fade(i%3 == 0 ? Gold : Pearl,3.5f*u*(1-u)));
+                }
+                Box(new Rect(0,0,Screen.width*.58f,Screen.height),Fade(Color.white,.52f),_shade);
             }
             else Box(screen,Ink);
         }
@@ -170,6 +185,29 @@ namespace Tide
             DrawDialog();
         }
 
+        private void DrawNowPlaying(float scale, float offX, float offY, string title, float age)
+        {
+            if (age < 0 || age >= 3f || string.IsNullOrEmpty(title)) return;
+            float enter = Mathf.SmoothStep(0, 1, age / .24f);
+            float alpha = enter * Mathf.SmoothStep(0, 1, (3f - age) / .35f);
+            // Anchor to the window edge even when the playfield is letterboxed.
+            float x = 10f - offX / scale - 8f * (1f - enter);
+            float y = 6f - offY / scale;
+            float width = 80f + 11.5f * title.Length;
+            Color saved = GUI.color;
+            Box(new Rect(x, y + 1, width, 21), Fade(Color.black, .45f * alpha), _rail);
+            Box(new Rect(x, y, width, 21), Fade(Color.white, alpha), _rail);
+            for (int i = 0; i < 5; ++i)
+            {
+                float h = 6f + 2.5f * Mathf.Sin(age * 12f + i * 1.7f) + 1.6f * Mathf.Sin(age * 7f - i);
+                Box(new Rect(x + 9f + i * 2.6f, y + 10.5f - .5f * h, 1.55f, h), Fade(Gold, alpha));
+            }
+            Word(new Rect(x + 25, y, 36, 21), "正在播放", 8.6f, Fade(Mist, alpha));
+            Box(new Rect(x + 65, y + 6, .6f, 9), Fade(Gold, .56f * alpha));
+            Word(new Rect(x + 70, y, width - 80, 21), title, 11.3f, Fade(Pearl, alpha), true);
+            GUI.color = saved;
+        }
+
         private void DrawTitle(float clock)
         {
             if (_logo)
@@ -178,7 +216,7 @@ namespace Tide
                 float flicker = Mathf.Pow(Mathf.Max(0,Mathf.Cos(clock*1.65f)),14f);
                 Spark(175,65,14+flicker*17,Fade(Gold,.44f+flicker*.54f));
             }
-            else Word(new Rect(30,45,270,110),"星潮",58,Pearl,true);
+            else Word(new Rect(30,45,270,110),"星噬",58,Pearl,true);
             for (int i=0;i<TitleLabels.Length;i++)
                 RailButton(Row(i),TitleLabels[i],_selection==i, true);
             bool hover = FullButton.Contains(_pointer);
@@ -238,7 +276,7 @@ namespace Tide
             Stroke(503,top+37,65,0,.6f,Fade(Gold,.48f));
             if (confirm)
             {
-                Word(new Rect(226,top+61,400,23),_page == Page.Quit?"确定退出《星潮》吗？":"当前对局将结束，确定返回主菜单吗？",12,Mist);
+                Word(new Rect(226,top+61,400,23),_page == Page.Quit?"确定退出《星噬》吗？":"当前对局将结束，确定返回主菜单吗？",12,Mist);
                 RailButton(Row(0),_page==Page.Quit?"退出游戏":"确认返回",_selection==0);
                 RailButton(Row(1),"取消",_selection==1);
                 return;
@@ -272,14 +310,15 @@ namespace Tide
                     Word(new Rect(222,357,408,21),"点击阵营出战     /     ← →  选择      Enter  确认",9.6f,Gold);
                     break;
                 case Page.Guide:
-                    GuideLine(135,"01   弹珠","倍率越高，槽口越窄。落到传送带上触发技能。\n同值球逐渐缩小，气流增强，后期趋于稳定。");
-                    GuideLine(183,"02   争夺","普攻沿边界占地。两倍盾半径内以十五倍转速自动近防。\n阵亡时，剩余弹珠合成一颗大球，朝随机方向发射。");
-                    GuideLine(231,"03   升级","全图占满后，每秒有 50 个光点飞向所属方的核心。\n每吸收 6000 个升一级，左侧增加一颗同色弹珠。");
-                    GuideLine(279,"04   操作","战场内移动鼠标瞄准，左键锁定敌方，右键解锁。\n移出战场可自动射击。按 1 至 4 调速，Esc 暂停。");
+                    GuideLine(128,"01   狙击","开场齐射炸出 144 枚碎片，只占地不伤盾。\n飞过一条对角线后开始衰减，两条时伤害减半，三条消散。");
+                    GuideLine(169,"02   弹珠","倍率越高，槽口越窄。直径超过四倍槽净宽时加速下坠。\n落到传送带后，炮台会在 2 至 4 秒内发动对应技能。");
+                    GuideLine(210,"03   机枪","近防时转速为平时的 20 倍，伤害和耗弹为 3 倍。\n优先攻击大球，范围为护盾半径的 2.5 倍，其余 2 倍。");
+                    GuideLine(251,"04   升级","全图占满后，每秒生成 50 个光点。竖条显示充能百分比。\n核心每吸收 6000 个升一级，左侧增加一颗同色弹珠。");
+                    GuideLine(292,"05   操作","战场内移动鼠标瞄准，左键锁定敌方，右键解锁。\n移出战场可自动射击。按 1 至 4 调速，Esc 暂停。");
                     RailButton(Row(0),"返回",true);
                     break;
                 case Page.Settings:
-                    for(int i=0;i<4;i++)
+                    for(int i=0;i<OptionLabels.Length;i++)
                     {
                         Rect b=Row(i);
                         bool active=_selection==i;
@@ -292,12 +331,16 @@ namespace Tide
                         {
                             int value=i==1?_music:_effects;
                             for(int k=0;k<10;k++)
-                                Box(new Rect(b.x+185+k*10.6f,b.y+14,8,8),Fade(c,k<value && !_muted?.93f:.15f));
+                                Box(new Rect(b.x+185+k*10.6f,b.center.y-4,8,8),Fade(c,k<value && !_muted?.93f:.15f));
                         }
                         else
-                            Word(new Rect(b.x+175,b.y,122,b.height), i==0?(Screen.fullScreen?"无边框全屏":"窗口模式"):Rates[_startSpeed],11.6f,c);
+                        {
+                            string value = i == 0 ? (Screen.fullScreen ? "无边框全屏" : "窗口模式")
+                                : i == 3 ? Rates[_startSpeed] : ParticleLabels[_particles];
+                            Word(new Rect(b.x+175,b.y,122,b.height),value,11.6f,c);
+                        }
                     }
-                    RailButton(Row(4),"完成",_selection==4);
+                    RailButton(Row(OptionLabels.Length),"完成",_selection==OptionLabels.Length);
                     Word(new Rect(230,372,392,20),_muted?"当前已静音     M  恢复声音":"← →  调整      M  静音      设置自动保存",9.5f,Mist);
                     break;
             }

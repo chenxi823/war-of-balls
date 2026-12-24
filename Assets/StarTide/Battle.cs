@@ -24,9 +24,10 @@ namespace Tide
         internal const float CoreRadius = 5f / 480f;
         internal float MuzzleRadius => shield > 0 ? rimRadius : .055f;
         internal float HitRadius => shield > 0 ? rimRadius : CoreRadius;
-        // Measured from the core, with one additional shield radius beyond the rim.
+        // Measure both ranges from the core, including after a shield breaks.
         internal const float DefenseRadiusFactor = 2f;
         internal float DefenseRadius => DefenseRadiusFactor * MuzzleRadius;
+        internal float OrbDefenseRadius => 2.5f * MuzzleRadius;
         internal float DefenseGridRadiusSq
         {
             get
@@ -52,6 +53,8 @@ namespace Tide
         internal float footprint;
         internal int query;
         internal Vector2 launchDir;
+        internal bool opening, scattered;
+        internal float ChargeDuration => opening ? Battle.ChargeTime * .5f : Battle.ChargeTime;
         internal bool Charging => skill == Skill.Snipe && age < 0f;
     }
 
@@ -61,7 +64,7 @@ namespace Tide
         public Vector2 p;
         public float radius, life;
         internal float startR, endR, dur;
-        internal double energy;
+        internal double energy, elapsed;
         internal Shot[] members;
     }
 
@@ -96,7 +99,9 @@ namespace Tide
         // 36 rounds per real second at 1x. Ammunition affects power, not cadence.
         internal const float GunRate = 72f, GunRadius = .00175f;
         internal const float SnipeSpeed = .975f;
-        const float PostWinFireTime = 10f;
+        // The arena spans [0,1] on each axis. Flight starts at release.
+        internal static readonly float SnipeDiagonalTime = Mathf.Sqrt(2f) / SnipeSpeed;
+        internal static readonly float SnipeLife = 3f * SnipeDiagonalTime;
         readonly Balance tuning;
         internal static readonly Vector2[] Corners = { new Vector2(0.13f, 0.13f), new Vector2(0.87f, 0.13f), new Vector2(0.13f, 0.87f), new Vector2(0.87f, 0.87f) };
         // Screen-space y points down. Array order is TL, TR, BL, BR.
@@ -114,19 +119,20 @@ namespace Tide
         internal Vector2? aimPoint;
         public float winnerAt { get; private set; }
         public Action<int> Killed, Bonus;
+        internal BattleEffects effects;
 
         readonly System.Random _rng, _gunSpread;
         readonly Stack<Shot> _shotPool = new Stack<Shot>(160);
         readonly Stack<Wave> _wavePool = new Stack<Wave>(16);
         readonly Stack<Flash> _flashPool = new Stack<Flash>(24);
         readonly float[] _gunCd = new float[4];
-        float _postWin = PostWinFireTime;
 
         public Battle(int seed) : this(seed, Balance.Load()) { }
 
         internal Battle(int seed, Balance balance)
         {
             _area[0] = cells.Length;
+            _openingSeed = seed ^ 0x2bf05aa1;
             _rng = new System.Random(seed);
             _gunSpread = new System.Random(seed ^ 0x37d73);
             _lightRandom = new System.Random(seed ^ 0x521a9);
@@ -156,6 +162,7 @@ namespace Tide
             else if (!b.alive || winner != -1) return;
 
             float mag = LogMag(amount);
+            effects?.Cast(tick, b, skill, mag);
             b.totals[(int)skill] += amount;
 
             if (skill == Skill.Shield)
@@ -202,20 +209,21 @@ namespace Tide
                 // Negative age denotes assembly. There is no moving hitbox or ink
                 // until the muzzle direction has been sampled at the end of it.
                 SpawnShot(team, Skill.Snipe, b.p + b.dir * b.MuzzleRadius, b.dir,
-                    .006f + .004f * mag, SnipeSpeed, float.PositiveInfinity, amount);
+                    .006f + .004f * mag, SnipeSpeed, SnipeLife, amount);
             }
             else
             {
-                const float maxReach = 1.26f;
-                SpawnWave(team, b.p, b.MuzzleRadius, maxReach, (maxReach - b.MuzzleRadius) / StormSpeed, amount);
+                // Reduce lifetime and range together to preserve the radial speed.
+                float start = b.MuzzleRadius;
+                float travel = 1.4f * (1.26f - start);
+                SpawnWave(team, b.p, start, start + travel, travel / StormSpeed, amount);
                 AddFlash(team, b.p, 0.07f + 0.05f * mag, 0.32f);
             }
         }
 
         public void Step(float dt)
         {
-            if (dt <= 0f) return;
-            while (dt > 0f)
+            while (dt > 0f && winner < 0)
             {
                 float h = Mathf.Min(dt, 1f / 60f);
                 dt -= h;
@@ -227,7 +235,6 @@ namespace Tide
         {
             time += dt;
             tick++;
-            if (winner != -1) _postWin = Mathf.Max(0f, _postWin - dt);
             float u = Mathf.Clamp01(time / tuning.overtime);
             float sd = Mathf.InverseLerp(tuning.overtime,tuning.limit,time);
             double fracDecay = .00002 + .0004 * u * u + .009 * sd + .045 * sd * sd;
@@ -237,21 +244,18 @@ namespace Tide
             {
                 var b = bases[t];
                 if (!b.alive) continue;
-                if (winner == -1)
-                {
-                    double weak = Mathf.Clamp(1f + 0.65f * (0.25f - b.share), 0.80f, 1.35f);
-                    if (b.shield > 0.0) { b.shield -= (b.shield * fracDecay + flatDecay) * weak * dt; if (b.shield <= 0.0) BreakShield(b); }
-                }
+                double weak = Mathf.Clamp(1f + 0.65f * (0.25f - b.share), 0.80f, 1.35f);
+                if (b.shield > 0.0) { b.shield -= (b.shield * fracDecay + flatDecay) * weak * dt; if (b.shield <= 0.0) BreakShield(b); }
                 // Preserve the starting footprint when changing the initial HP.
                 float target = (30f + 21f * Mathf.Sqrt((float)(b.shield / Math.Max(1, tuning.shield)))) / 480f;
                 b.rimRadius = Mathf.Lerp(b.rimRadius, Mathf.Min(target, MaxRimRadius), 1f - Mathf.Exp(-10f * dt));
-                AimTurret(b, dt);
+                if (!_openingAim) AimTurret(b, dt);
             }
             // All four barrels read the same pre-fire state.
             for (int t = 0; t < 4; ++t)
             {
                 var b = bases[t];
-                if (b.alive && b.ammo > 0 && (winner == -1 || _postWin > 0f))
+                if (b.alive && b.ammo > 0)
                 {
                     // At 1x there are only 30 battle steps per second. Carry the
                     // fractional cooldown and emit every round due this step.
@@ -266,11 +270,8 @@ namespace Tide
             StepProjectiles(dt);
             UpdateShares();
             StepFlashes(dt);
-            if (winner == -1)
-            {
-                ResolveOutcome();
-                if (winner == -1 && MapFull) StepLights(dt);
-            }
+            ResolveOutcome();
+            if (winner == -1 && MapFull) StepLights(dt);
             // The volley can reclaim the last cell or destroy a pellet. Show the
             // target that still exists on this frame without turning twice.
             foreach (var b in bases) RefreshDefense(b);
@@ -278,10 +279,11 @@ namespace Tide
 
         void FireGun(int team, BaseState b)
         {
-            // Three percent per second, split equally over the firing cadence.
-            double energy = b.ammo * .03 / GunRate;
-            b.ammo -= energy;
             bool defending = b.defenseAim.HasValue;
+            // Lock cost and damage together at launch. Switching targets or
+            // leaving point defense never changes a round already in flight.
+            double energy = b.ammo * .03 / GunRate * (defending ? 3 : 1);
+            b.ammo -= energy;
             float spread = ((float)_gunSpread.NextDouble() - .5f) * .115f;
             Vector2 dir = defending ? b.dir : Rot(b.dir, spread);
             // A recaptured shield can enclose hostile cells behind its muzzle.
@@ -311,8 +313,9 @@ namespace Tide
             if (b.shield <= 0) BreakShield(b);
         }
 
-        static void BreakShield(BaseState b)
+        void BreakShield(BaseState b)
         {
+            effects?.Impact(BattleEffects.Kind.Shatter, tick, b.team, b.p, b.dir, b.rimRadius * GridSize);
             b.shield = 0;
             b.breaks++;
         }
@@ -327,6 +330,7 @@ namespace Tide
                 if (b.hp <= 0.0)
                 {
                     b.alive = false; b.deathTime = time;
+                    effects?.Impact(BattleEffects.Kind.Nova, tick, t, b.p, b.dir);
                     AddFlash(t, b.p, 0.18f, 0.55f);
                     Killed?.Invoke(t);
                 }
@@ -350,7 +354,7 @@ namespace Tide
 
         void SetWinner(int w)
         {
-            winner = w; winnerAt = time; _postWin = PostWinFireTime;
+            winner = w; winnerAt = time;
             lightPoints.Clear();
             // The time-limit tiebreak must leave the same single-survivor state as a knockout.
             foreach (var b in bases)
@@ -358,6 +362,7 @@ namespace Tide
                 if (b.team == w) { b.alive = true; b.deathTime = 0; continue; }
                 if (!b.alive) continue;
                 b.alive = false; b.deathTime = time; b.hp = b.shield = 0;
+                effects?.Impact(BattleEffects.Kind.Nova, tick, b.team, b.p, b.dir);
                 Killed?.Invoke(b.team);
             }
             if (bases[w].hp < 1.0) bases[w].hp = 1.0;
@@ -365,11 +370,11 @@ namespace Tide
             AddFlash(w, bases[w].p, 0.22f, 0.65f);
         }
 
-        void SpawnShot(int team, Skill skill, Vector2 p, Vector2 dir, float radius, float speed, float maxAge, double energy)
+        Shot SpawnShot(int team, Skill skill, Vector2 p, Vector2 dir, float radius, float speed, float maxAge, double energy)
         {
             var s = _shotPool.Count > 0 ? _shotPool.Pop() : new Shot();
             s.team = team; s.skill = skill; s.p = p; s.dir = dir; s.radius = radius; s.speed = speed;
-            s.painted = false;
+            s.painted = s.opening = s.scattered = false;
             s.legAge = 0;
             s.age = skill == Skill.Snipe ? -ChargeTime : 0f;
             s.launchDir = dir;
@@ -377,12 +382,14 @@ namespace Tide
             if (skill == Skill.Snipe)
                 s.members = MakePellets(team, skill, SnipeRadius, energy);
             shots.Add(s);
+            return s;
         }
 
         void SpawnWave(int team, Vector2 p, float sr, float er, float dur, double energy)
         {
             var w = _wavePool.Count > 0 ? _wavePool.Pop() : new Wave();
             w.team = team; w.p = p; w.startR = sr; w.endR = er; w.radius = sr; w.dur = dur; w.life = 1f; w.energy = energy;
+            w.elapsed = 0;
             if (energy > 0) w.members = MakePellets(team, Skill.Storm, StormRadius, energy);
             waves.Add(w);
         }

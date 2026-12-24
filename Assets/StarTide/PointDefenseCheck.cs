@@ -24,6 +24,76 @@ namespace Tide
                 return new Vector2(x+.5f, y+.5f) / GridSize;
             }
 
+            void CheckOrbRange(BaseState home, int foe, Vector2 axis)
+            {
+                float r = home.MuzzleRadius;
+                // The other threats are closer than the orb, but all outside
+                // their own 2R limit. They must not acquire the orb's reach.
+                var fringe = Tile(foe, home.p + axis * (2.1f * r));
+                Shot Threat(Skill skill, float radius, float reach) => new Shot {
+                    team = foe, skill = skill, radius = radius, energy = 100,
+                    p = home.p + axis * (reach * r + radius)
+                };
+                void ExpectLock(Vector2? aim, string reason, int cell = -1)
+                {
+                    battle.RefreshDefense(home);
+                    Check(home.defenseAim == aim && home.defenseCell == cell, reason);
+                }
+                var gun = Threat(Skill.Gun, GunRadius, 2.15f);
+                var filament = Threat(Skill.Snipe, SnipeRadius, 2.2f);
+                var storm = Threat(Skill.Storm, StormRadius, 2.25f);
+                var ball = Threat(Skill.Orb, .05f, 2.5f);
+                ball.p += axis * .0001f;
+                battle.shots.Add(ball);
+                battle.shots.Add(gun);
+                battle.shots.Add(new Shot { team = foe, skill = Skill.Snipe, energy = 100, members = new[] { filament } });
+                battle.waves.Add(new Wave { team = foe, members = new[] { storm } });
+                ExpectLock(null, "orb outside 2.5R and non-orb threats outside 2R");
+                ball.p -= axis * .0002f;
+                ExpectLock(ball.p, "orb edge alone initiates defense at 2.5R");
+                ball.p += axis * .0002f;
+                // Establish a tile lock with all three types of small rounds nearby.
+                var land = Tile(foe, home.p + axis * (1.3f * r));
+                int square = (int)(land.y * GridSize) * GridSize + (int)(land.x * GridSize);
+                filament.p = home.p + axis * (1.5f * r);
+                gun.p = home.p + axis * (1.65f * r);
+                storm.p = home.p + axis * (1.8f * r);
+                ExpectLock(land, "nearest tile before orb entry", square);
+                ball.p -= axis * .0002f;
+                ExpectLock(ball.p, "orb at 2.5R preempts the tile and all nearer rounds");
+                battle.shots.Reverse();
+                ExpectLock(ball.p, "orb priority independent of shot order");
+                home.ammo = 12e6;
+                battle.FireGun(home.team, home);
+                Check(battle.shots[battle.shots.Count-1].energy == 15000 && home.ammo == 11985000,
+                    "triple energy and cost against an orb beyond 2R");
+                home.ammo = 0;
+                // The larger orb has the nearer edge despite its more distant centre.
+                var closer = Threat(Skill.Orb, .09f, 2.35f);
+                battle.shots.Add(closer);
+                ExpectLock(closer.p, "nearest eligible orb edge wins");
+                closer.energy = 0;
+                ExpectLock(ball.p, "retarget surviving orb immediately");
+                ball.p += axis * .0002f;
+                ExpectLock(land, "restore tile on orb exit", square);
+                Tile(home.team, land);
+                ball.p -= axis * .0002f;
+                ExpectLock(ball.p, "orb reentry preempts nearby pellets");
+                ball.energy = 0;
+                ExpectLock(filament.p, "retarget nearest sniper on orb depletion");
+                ball.energy = 100;
+                ball.team = home.team;
+                filament.energy = 0;
+                ExpectLock(gun.p, "ignore friendly orb and depleted sniper");
+                gun.energy = 0;
+                ExpectLock(storm.p, "retarget live storm member");
+                storm.energy = 0;
+                ExpectLock(null, "ignore friendly and depleted threats");
+                battle.shots.Clear();
+                battle.waves.Clear();
+                Tile(home.team, fringe);
+            }
+
             for (int t = 0; t < 4; ++t)
             {
                 var home = battle.bases[t];
@@ -48,6 +118,11 @@ namespace Tide
                 shot.p -= axis * .0002f;
                 Check(battle.NearestThreat(home) == shot.p, "pellet enters 2R");
                 battle.shots.Clear();
+                CheckOrbRange(home, foe, axis);
+                double savedShield = home.shield;
+                home.shield = 0;
+                CheckOrbRange(home, foe, axis);
+                home.shield = savedShield;
 
                 Vector2 start = home.dir;
                 Vector2 inward = (Vector2.one * .5f - home.p).normalized;
@@ -60,7 +135,7 @@ namespace Tide
                 battle.Step(dt);
                 float turn = Vector2.SignedAngle(start, inward);
                 Check(home.defenseAim == near && Mathf.Abs(Vector2.SignedAngle(start, home.dir) -
-                    Mathf.Clamp(turn, -9, 9)) < .01f, "shortest arc and 15x slew");
+                    Mathf.Clamp(turn, -12, 12)) < .01f, "shortest arc and 20x slew");
                 for (int i = 0; i < 60; i++) battle.Step(dt);
                 Check(Vector2.Dot(home.dir, (near - home.p).normalized) > .999999f, "tracking");
                 Tile((t+2)%4, near);
@@ -75,33 +150,6 @@ namespace Tide
             }
 
             var guard = battle.bases[0];
-            Vector2 land = Tile(1, guard.p + new Vector2(.1655f,.0005f));
-            var orb = new Shot { team = 1, skill = Skill.Orb, p = guard.p + Vector2.up * .25f,
-                energy = 1000000, radius = .05f };
-            battle.shots.Add(orb);
-            Check(battle.NearestThreat(guard) == land, "nearer tile wins");
-            orb.p = guard.p + Vector2.up * .21f;
-            Check(battle.NearestThreat(guard) == orb.p, "orb edge wins over nearer tile centre");
-            orb.p = guard.p + Vector2.up * .25f;
-            Tile(0, land);
-            Check(battle.NearestThreat(guard) == orb.p, "orb enters before centre");
-            orb.team = 0;
-            Check(!battle.NearestThreat(guard).HasValue, "ignore friendly orb");
-
-            var p = new Shot { team = 1, skill = Skill.Storm, p = guard.p + Vector2.right * .16f,
-                energy = 5, radius = StormRadius };
-            var sniper = new Shot { team = 2, skill = Skill.Snipe, p = guard.p + Vector2.up * .14f,
-                energy = 5, radius = SnipeRadius };
-            battle.waves.Add(new Wave { team = 1, members = new[] { p } });
-            battle.shots.Add(new Shot { team = 2, skill = Skill.Snipe, members = new[] { sniper }, energy = 5 });
-            Check(battle.NearestThreat(guard) == sniper.p, "individual sniper");
-            sniper.energy = 0;
-            Check(battle.NearestThreat(guard) == p.p, "retarget live storm member");
-            p.energy = 0;
-            Check(!battle.NearestThreat(guard).HasValue, "ignore depleted members");
-            battle.waves.Clear();
-            battle.shots.Clear();
-
             battle.commander = 0;
             battle.aimPoint = guard.p + Vector2.left;
             guard.ammo = 500000;
@@ -147,6 +195,8 @@ namespace Tide
                 Check(guard.defenseAim == start, "acquire " + threat);
                 battle.FireGun(0, guard);
                 var outgoing = battle.shots[battle.shots.Count-1];
+                Check(outgoing.energy == 15000 && guard.ammo == 12e6 - 15000,
+                    "triple energy and cost against " + threat);
                 outgoing.p = center - new Vector2(.004f, .0017f);
                 battle.StepProjectiles(dt);
                 Check(outgoing.p.x > incoming.p.x && incoming.energy > 0 && outgoing.energy > 0 &&
@@ -165,6 +215,31 @@ namespace Tide
             for (int i = 0; i < 24 && (battle.cells[at] & 7u) != 1u; ++i) battle.Step(dt);
             Check((battle.cells[at] & 7u) == 1u && !guard.defenseAim.HasValue && guard.defenseCell == -1,
                 "release on the exact recapture tick");
+
+            // The same magazine fires a defensive round and, once the threat
+            // is gone, a normal round. Only the first one gets the multiplier.
+            battle = new Battle(178);
+            guard = battle.bases[0];
+            guard.ammo = 12e6;
+            var tile = Tile(1, guard.p + Vector2.right * .145f);
+            battle.AimTurret(guard, dt);
+            battle.FireGun(0, guard);
+            var boosted = battle.shots[0];
+            Check(guard.defenseAim == tile && boosted.energy == 15000 && guard.ammo == 11985000,
+                "triple energy and cost against territory");
+            Tile(0, tile);
+            battle.RefreshDefense(guard);
+            double remaining = guard.ammo;
+            battle.FireGun(0, guard);
+            double normal = remaining * .03 / GunRate;
+            Check(!guard.defenseAim.HasValue && boosted.energy == 15000 &&
+                battle.shots[1].energy == normal && guard.ammo == remaining - normal,
+                "normal cost after release, defensive shot retains power");
+            var target = battle.bases[1];
+            double shield = target.shield;
+            battle.HitBase(boosted, target);
+            Check(target.shield == shield - 15000, "defensive round damage on shield");
+            Debug.Log("TideChecks: point defense triples damage and cost, then resets on clearance");
 
             // Green sniper path from the red-corner replay. After the trails
             // expire, a single green pixel must still survive red field smoothing.
@@ -214,7 +289,7 @@ namespace Tide
                 Debug.Log("TideChecks: GPU guard visibility, 2R fringe and immediate release OK");
             }
             finally { UnityEngine.Object.DestroyImmediate(pixel); }
-            Debug.Log("TideChecks: point defense OK. Four teams, 2R from core, 15x slew, gun and storm pass-through, recapture and resume");
+            Debug.Log("TideChecks: point defense OK. Four teams, orb priority at 2.5R, fallback at 2R, 20x slew, gun and storm pass-through, recapture and resume");
         }
     }
 }

@@ -7,7 +7,7 @@ namespace Tide
     public sealed partial class Battle
     {
         internal const float MaxRimRadius = 61f / 480f;
-        const float DefenseTurnFactor = 15f;
+        const float DefenseTurnFactor = 20f;
 
         // The four largest guard circles never overlap. Sort one corner's cells
         // by distance to the rendered cell centre, then mirror the lookup.
@@ -110,12 +110,19 @@ namespace Tide
         Vector2? NearestThreat(BaseState home, out int cell)
         {
             cell = -1;
-            float nearest = home.DefenseRadius;
             Vector2? aim = null;
 
+            // Resolve orbs first so even a tile under the core cannot pull
+            // the barrel away. Compare surface distances only within this group.
+            float nearest = home.OrbDefenseRadius;
+            foreach (Shot s in shots)
+                if (s.skill == Skill.Orb) ConsiderPellet(s, home, ref nearest, ref aim);
+            if (aim.HasValue) return aim;
+
+            nearest = home.DefenseRadius;
             foreach (Shot s in shots)
             {
-                if (s.team == home.team || s.energy <= 0) continue;
+                if (s.skill == Skill.Orb || s.team == home.team || s.energy <= 0) continue;
                 if (s.members == null) ConsiderPellet(s, home, ref nearest, ref aim);
                 else foreach (Shot p in s.members) ConsiderPellet(p, home, ref nearest, ref aim);
             }
@@ -125,13 +132,8 @@ namespace Tide
                 foreach (Shot p in wave.members) ConsiderPellet(p, home, ref nearest, ref aim);
             }
             int rank = _intrusions[home.team].Nearest();
-            float limitSq = home.DefenseGridRadiusSq;
-            if (aim.HasValue)
-            {
-                float distance = nearest * GridSize;
-                limitSq = Mathf.Min(limitSq, distance * distance);
-            }
-            if (rank >= 0 && GuardMap.DistanceSq[rank] <= limitSq)
+            float limit = nearest * GridSize;
+            if (rank >= 0 && GuardMap.DistanceSq[rank] <= limit * limit)
             {
                 cell = GuardMap.Tiles[4 * rank + home.team];
                 return new Vector2(cell % GridSize + .5f, cell / GridSize + .5f) / GridSize;

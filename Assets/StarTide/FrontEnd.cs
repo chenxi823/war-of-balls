@@ -8,7 +8,8 @@ namespace Tide
         private enum Page { Title, Teams, Guide, Settings, Pause, Leave, Quit, Launch, Match }
         private Page _page;
         private int _selection, _hoverRow = -1, _player = -1, _focusTarget = -1;
-        private int _music, _effects, _startSpeed;
+        private int _music, _effects, _startSpeed, _particles;
+        private static readonly string[] ParticleLabels = { "柔和", "标准", "华丽" };
         private float _openedAt, _selectionAt, _displaySettle;
         private bool _qa, _lastFull;
         private int _windowW, _windowH;
@@ -29,6 +30,7 @@ namespace Tide
             _music = Mathf.Clamp(PlayerPrefs.GetInt(Pref + "Music", 8), 0, 10);
             _effects = Mathf.Clamp(PlayerPrefs.GetInt(Pref + "Effects", 8), 0, 10);
             _startSpeed = Mathf.Clamp(PlayerPrefs.GetInt(Pref + "Speed", 1), 0, 3);
+            _particles = Mathf.Clamp(PlayerPrefs.GetInt(Pref + "Particles", 2), 0, ParticleLabels.Length-1);
             _muted = !_qa && PlayerPrefs.GetInt(Pref + "Muted", 0) == 1;
             _sound.Muted = _muted;
             _sound.Levels(_music, _effects);
@@ -94,7 +96,7 @@ namespace Tide
         }
 
         private int Rows => _page switch {
-            Page.Title => 5, Page.Pause => 4, Page.Settings => 5, Page.Teams => 4,
+            Page.Title => 5, Page.Pause => 4, Page.Settings => OptionLabels.Length+1, Page.Teams => 4,
             Page.Quit or Page.Leave => 2, _ => 1
         };
 
@@ -104,7 +106,7 @@ namespace Tide
             {
                 case Page.Title: return new Rect(69, 197 + i * 43, 199, 35);
                 case Page.Teams: return new Rect(249 + i * 91, 191, 81, 110);
-                case Page.Settings: return new Rect(266, 146 + i * 46, 320, 36);
+                case Page.Settings: return new Rect(266, 137 + i * 39, 320, 33);
                 case Page.Pause: return new Rect(313, 168 + i * 47, 226, 36);
                 case Page.Quit:
                 case Page.Leave: return new Rect(272 + i * 160, 266, 148, 36);
@@ -182,7 +184,7 @@ namespace Tide
                         Input.GetKeyDown(KeyCode.DownArrow) || Input.GetKeyDown(KeyCode.S) ? 1 : 0;
             int side = Input.GetKeyDown(KeyCode.LeftArrow) || Input.GetKeyDown(KeyCode.A) ? -1 :
                        Input.GetKeyDown(KeyCode.RightArrow) || Input.GetKeyDown(KeyCode.D) ? 1 : 0;
-            if (_page == Page.Settings && side != 0 && _selection < 4) { AdjustSetting(_selection, side); return true; }
+            if (_page == Page.Settings && side != 0 && _selection < OptionLabels.Length) { AdjustSetting(_selection, side); return true; }
             if (side != 0) delta = side;
             if (delta != 0) SelectRow((_selection + delta + Rows) % Rows);
             if (click && _hoverRow >= 0 || enter || Input.GetKeyDown(KeyCode.Space))
@@ -216,7 +218,7 @@ namespace Tide
                     }
                     break;
                 case Page.Settings:
-                    if (_selection == 4) GoBack();
+                    if (_selection == OptionLabels.Length) GoBack();
                     else AdjustSetting(_selection, direction);
                     break;
                 case Page.Guide: GoBack(); break;
@@ -246,6 +248,11 @@ namespace Tide
                 case 2: _effects = Mathf.Clamp(_effects + delta, 0, 10); SaveOption("Effects", _effects); break;
                 case 3: _startSpeed = (_startSpeed + delta + Speeds.Length) % Speeds.Length;
                     SaveOption("Speed", _startSpeed); break;
+                case 4:
+                    _particles = (_particles + delta + ParticleLabels.Length) % ParticleLabels.Length;
+                    SaveOption("Particles", _particles);
+                    ApplyParticleLevel();
+                    break;
             }
             if (option == 1 || option == 2)
             {
@@ -255,16 +262,22 @@ namespace Tide
             }
         }
 
+        private void ApplyParticleLevel()
+        {
+            float intensity = _particles == 0 ? .34f : _particles == 1 ? .68f : 1f;
+            if (_arena != null) _arena.Effects.Intensity = intensity;
+            if (_pinView != null) _pinView.Intensity = intensity;
+        }
+
         private void ReturnHome()
         {
             DetachBattle();
             _results.Reset();
             _player = -1;
-            _showingResults = false;
             OpenPage(Page.Title);
         }
 
-        private static readonly string[] ReportActions = { "对局名次", "六维表现", "火力战报", "再来一局", "主菜单" };
+        private static readonly string[] ReportActions = { "对局名次", "五维表现", "火力战报", "再来一局", "主菜单" };
         private int CurrentReport => (int)(_resultsElapsed / Results.PageDuration) % 3;
         private static Rect ReportButton(int index) => new Rect(170 + index*101 + (index >= 3 ? 17 : 0), 439, 94, 27);
 

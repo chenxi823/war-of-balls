@@ -1,5 +1,6 @@
 #if UNITY_EDITOR
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using UnityEngine;
 
@@ -21,6 +22,8 @@ namespace Tide
         public static void Run()
         {
             CombatCheck.Run();
+            CheckOpening();
+            CheckFinalTick();
             CheckRotation();
             Battle.CheckPointDefense();
             CheckGunRate();
@@ -29,7 +32,77 @@ namespace Tide
             CheckStorm();
             CheckStormTrail();
             CheckSnipe();
+            CheckSnipeRange();
+            CheckSnipeEffects();
             CheckPelletContacts();
+        }
+
+        static void CheckOpening()
+        {
+            Battle Volley(int seed)
+            {
+                var b = new Battle(seed, new Balance { ammo = 0 }) { commander = 1, aimPoint = Vector2.up };
+                b.BeginOpening();
+                b.BeginOpening();
+                Require(b.shots.Count == 4 && b.shots.All(s => s.opening && s.Charging), "Opening did not start once");
+                return b;
+            }
+            var live = Volley(17);
+            var replay = Volley(17);
+            var other = Volley(19);
+            var fx = live.effects = new BattleEffects();
+            int launches = 0, impacts = 0;
+            fx.Sound = e =>
+            {
+                if (e.kind == BattleEffects.Kind.Launch)
+                {
+                    ++launches;
+                    Require(e.tick == 36 && Vector2.Dot(e.direction, (Vector2.one*500 - e.point).normalized) > .9999f,
+                        "Opening launch time or direction");
+                }
+                if (e.kind == BattleEffects.Kind.Convergence)
+                {
+                    ++impacts;
+                    Require(e.tick == 62 && e.point == Vector2.one*500, "Off-centre collision");
+                }
+            };
+            float initial = live.bases.Sum(b => b.share);
+            for (int i = 1; i <= 140; ++i)
+            {
+                live.Step(Dt);
+                fx.Flush(i);
+                replay.Step(Dt);
+                other.Step(Dt);
+                if (i == 36) Require(live.bases.Sum(b => b.share) == initial, "Charge took land early");
+                if (i == 62) Require(live.shots.Count == 4 && live.shots.All(s => s.scattered &&
+                    s.members.Count(m => m.energy > 0) == Battle.ShardCount), "Missing opening shards");
+            }
+            float claimed = live.bases.Sum(b => b.share) - initial;
+            Require(launches == 4 && impacts == 1 && live.shots.Count == 0, "Opening lifecycle");
+            Require(claimed > .1f && live.bases.All(b => b.totals.Sum() == 0 && b.shield > 124e6) &&
+                live.bases.Max(b => b.share) - live.bases.Min(b => b.share) < .003f, "Opening budget or symmetry");
+            Require(live.cells.SequenceEqual(replay.cells) && !live.cells.SequenceEqual(other.cells),
+                "Opening must depend on the seed, not the renderer");
+            live.Redeem(0, Skill.Snipe, 10000, Vector2.zero, false);
+            var sniper = live.shots.Single();
+            Require(!sniper.opening && !sniper.scattered && sniper.age == -Battle.ChargeTime &&
+                sniper.members.All(p => !p.opening && p.energy > 0 && p.radius == Battle.SnipeRadius),
+                "Opening state leaked into regular sniper pool");
+            Debug.Log($"TideChecks: four launches, one collision, seeded opening claimed {claimed:P2} of map");
+        }
+
+        static void CheckFinalTick()
+        {
+            foreach (int dead in new[] { 0, 3, 4 })
+            {
+                var b = new Battle(17, new Balance { limit = dead == 0 ? Dt : 100 });
+                for (int i = 0; i < dead; ++i) b.bases[i].hp = 0;
+                b.Step(.1f);
+                b.Step(1f);
+                Require(b.tick == 1 && b.winner >= 0 && b.winnerAt == Dt && b.time == b.winnerAt &&
+                    b.bases.Count(x => x.alive) == 1 && b.bases[b.winner].alive, "Match continued after victory");
+            }
+            Debug.Log("TideChecks: knockout, time limit and simultaneous deaths freeze on the winning tick");
         }
 
         static void CheckRotation()
@@ -55,7 +128,9 @@ namespace Tide
 
         static void CheckGunRate()
         {
-            var match = new Battle(99);
+            // A 100B gun can now eliminate the other turrets before the
+            // sampling window ends. Keep all four firing for the full test.
+            var match = new Battle(99, new Balance { shield = 1e12 });
             double[] ammo = { 50000, 500000, 2470000, 1e11 };
             foreach (var b in match.bases) b.ammo = ammo[b.team];
             int[] counts = new int[4];
@@ -128,16 +203,24 @@ namespace Tide
                 float initial = origin.share;
                 float Fire(double hp)
                 {
+                    float muzzle = origin.MuzzleRadius;
+                    float oldDuration = 2f * (1.26f - muzzle) / Battle.StormSpeed;
+                    float duration = oldDuration * .70f;
+                    int lifetime = Mathf.CeilToInt(duration / Dt);
                     match.Redeem(team, Skill.Storm, hp, Vector2.zero, false);
                     var front = match.waves.Single();
-                    Require(front.p == origin.p && front.radius == origin.rimRadius && front.members.Length == 720,
+                    Require(front.p == origin.p && front.radius == muzzle && front.members.Length == 720,
                         "Storm geometry");
+                    Require(Math.Abs(front.dur - duration) < .00001f, "Storm lifetime should be 30% shorter");
                     Require(Math.Abs(front.members.Sum(p => p.energy) - hp) < .001, "Storm budget");
-                    for (int i = 0; i < 400 && match.waves.Count > 0; ++i)
+                    int firstTick = match.tick;
+                    for (int i = 0; i < lifetime && match.waves.Count > 0; ++i)
                     {
                         float last = front.radius;
                         match.Step(Dt);
-                        Require(front.radius > last, "Stalled storm");
+                        float expected = muzzle + Mathf.Min((i + 1) * Dt, duration) * Battle.StormSpeed;
+                        Require(front.radius > last && Mathf.Abs(front.radius - expected) < .00001f,
+                            "Storm stalled or changed speed");
                         if (front.members == null) continue;
                         foreach (Shot pellet in front.members)
                         {
@@ -150,6 +233,11 @@ namespace Tide
                         }
                     }
                     Require(match.waves.Count == 0, "Storm did not finish");
+                    if (hp == FullMapStormHp)
+                    {
+                        Require(match.tick - firstTick == lifetime, "Unopposed storm expired early");
+                        Debug.Log($"TideChecks: storm from {muzzle:F5} lasted {lifetime} ticks at original speed");
+                    }
                     return origin.share;
                 }
                 float once = Fire(262144), twice = Fire(262144);
@@ -158,6 +246,11 @@ namespace Tide
                 origin = match.bases[team];
                 float large = Fire(FullMapStormHp);
                 Require(match.cells.All(c => (c & 7) == team+1) && large == 1, "Uncontested map coverage");
+                if (team == 0)
+                {
+                    origin.shield = 0;
+                    Fire(FullMapStormHp); // Different muzzle radius, same pooled wave.
+                }
                 Debug.Log($"TideChecks: team {team} seeds {initial:P2} early {once:P2}/{twice:P2} large {large:P2}");
             }
         }
@@ -166,8 +259,12 @@ namespace Tide
         {
             var match = EmptyRange(0);
             match.Redeem(0, Skill.Storm, FullMapStormHp, Vector2.zero, false);
-            for (int i = 0; i < 400 && match.waves.Count > 0; ++i) match.Step(Dt);
-            Require(match.waves.Count == 0, "Storm never finished");
+            // Freeze at a fixed radius to compare the same trail ages.
+            var wave = match.waves.Single();
+            int sampleTick = Mathf.CeilToInt((1.26f - wave.startR) / Battle.StormSpeed / Dt);
+            for (int i = 0; i < sampleTick; ++i) match.Step(Dt);
+            Require(match.waves.Count == 1 && Mathf.Abs(wave.radius - 1.26f) < Battle.StormSpeed * Dt,
+                "Storm should still be active at its former endpoint");
             using var field = new StarFluid();
             var patch = new Texture2D(48, 48, TextureFormat.RGB24, false);
             RenderTexture previous = RenderTexture.active;
@@ -185,8 +282,8 @@ namespace Tide
                 float after = Red();
                 match.tick += 300;
                 float expired = Red();
+                Debug.Log($"TideChecks: GPU storm red at radius 1.26 {fresh:F2}, +3s {after:F2}, +8s {expired:F2}");
                 Require(after > expired + 6 && fresh > after && expired > 18 && expired < 55, "Field trail persistence/fade");
-                Debug.Log($"TideChecks: GPU storm red at finish {fresh:F2}, +3s {after:F2}, +8s {expired:F2}");
             }
             finally
             {
@@ -222,11 +319,27 @@ namespace Tide
 
             match = new Battle(10) { commander = 0, aimPoint = new Vector2(.87f,.13f) };
             foreach (var b in match.bases) b.ammo = 0;
+            var damage = new List<BattleEffects.Burst>();
+            match.effects = new BattleEffects();
+            match.effects.Sound = e =>
+            {
+                if (e.kind == BattleEffects.Kind.Shatter || e.kind == BattleEffects.Kind.Nova) damage.Add(e);
+            };
             double initialShield = match.bases[1].shield;
             match.Redeem(0, Skill.Snipe, 6000000, Vector2.zero, false);
             for (int i = 0; i < 160; ++i) match.Step(Dt);
-            Require(match.shots.Count == 0 && match.flashes.Count == 0 && initialShield - match.bases[1].shield > 5e6,
+            Require(damage.Count == 0 && match.shots.Count == 0 && match.flashes.Count == 0 &&
+                initialShield - match.bases[1].shield > 5e6,
                 "Shield should absorb the whole sniper volley silently");
+
+            // The next volley breaks the weakened shield and reaches the exposed core.
+            match.bases[1].shield = 10000;
+            match.Redeem(0, Skill.Snipe, 6000000, Vector2.zero, false);
+            for (int i = 0; i < 160; ++i) match.Step(Dt);
+            Require(!match.bases[1].alive && damage.Count == 2 && damage.All(e => e.team == 1) &&
+                damage[0].kind == BattleEffects.Kind.Shatter && damage[1].kind == BattleEffects.Kind.Nova &&
+                damage[0].tick < damage[1].tick, "Expected one shield break sound followed by one elimination sound");
+            Debug.Log($"TideChecks: one shield break at tick {damage[0].tick}, one elimination at tick {damage[1].tick}");
 
             // Isolate a single degree pair and put an enemy orb in its path.
             match = EmptyRange(0);
@@ -257,9 +370,138 @@ namespace Tide
             Debug.Log("TideChecks: individual sniper attrition, repeated sparks, shield and storm intercepts OK");
         }
 
+        static void CheckSnipeEffects()
+        {
+            // One real volley traverses three distinct surfaces. Remove the
+            // other launchers so that each capture is attributable to it.
+            Battle Lane(double hp, BattleEffects effects)
+            {
+                Battle match = EmptyRange(0);
+                match.effects = effects;
+                for (int y = 450; y < 550; ++y)
+                {
+                    Array.Fill(match.cells, 1u, y*Battle.GridSize+250, 180);
+                    Array.Fill(match.cells, 2u, y*Battle.GridSize+550, 360);
+                }
+                match.Redeem(0, Skill.Snipe, hp, Vector2.zero, false);
+                Shot volley = match.shots.Single();
+                volley.age = 0;
+                volley.p = new Vector2(.30f,.50f);
+                volley.dir = volley.launchDir = Vector2.right;
+                foreach (var pellet in volley.members) pellet.p = volley.p;
+                return match;
+            }
+
+            var lightning = new Queue<BattleEffects.Burst>();
+            void Hear(BattleEffects.Burst e)
+            {
+                if (e.kind == BattleEffects.Kind.Breach || e.kind == BattleEffects.Kind.Strike) lightning.Enqueue(e);
+            }
+            var fx = new BattleEffects { Sound = Hear };
+            var live = Lane(12000000, fx);
+            var reference = Lane(12000000, null);
+            int first = -1, hits = 0;
+            using var trails = new ParticleTrails();
+            for (int i = 0; i < 31; i++)
+            {
+                live.Step(Dt);
+                reference.Step(Dt);
+                fx.Flush(live.tick);
+                trails.Sample(live);
+                if (i == 5) Require(fx.minor.All(b => b.size == 0), "Friendly land emitted a capture");
+                if (i == 12) Require(fx.minor.Any(b => b.kind == BattleEffects.Kind.Dust && b.previous < 0),
+                    "Neutral capture lost its dust");
+                foreach (var b in fx.major)
+                {
+                    if (b.size <= 0 || b.tick != live.tick) continue;
+                    Require(b.point.x >= 550 && b.point.x < 910 && b.team == 0 && b.previous == 1,
+                        "Sniper bolts must originate on a paid enemy cell");
+                    int tile = (int)b.point.y*Battle.GridSize + (int)b.point.x;
+                    Require((live.cells[tile]&7u) == 1u, "Burst escaped captured cells");
+                    Require(b.kind == (first < 0 ? BattleEffects.Kind.Breach : BattleEffects.Kind.Strike),
+                        "First breach and continuous strikes should be distinct");
+                    Require(lightning.Count > 0 && lightning.Dequeue().Equals(b),
+                        "Sniper lightning sound must match the capture's kind, tick and position");
+                    if (first < 0)
+                    {
+                        first = live.tick;
+                        CheckSparkPixels(live, trails, b.point);
+                    }
+                    hits++;
+                }
+                Require(lightning.Count == 0, "Duplicate lightning sound or electric hit on friendly/neutral land");
+            }
+            Require(first > 12 && hits >= 12 && fx.major.Any(b => b.tail.sqrMagnitude > 400),
+                "Missing sustained lightning");
+            Require(live.cells.SequenceEqual(reference.cells) &&
+                live.shots.Single().energy == reference.shots.Single().energy, "Particles changed combat");
+            fx.Reset();
+            fx.Sound = Hear;
+            Require(fx.major.All(b => b.size == 0) && fx.minor.All(b => b.size == 0), "Stale bursts on replay");
+            live = Lane(Battle.SwarmCount * (Battle.CellHp - 1), fx);
+            foreach (var m in live.shots.Single().members) m.p = new Vector2(.55f,.5f);
+            live.shots.Single().p = new Vector2(.55f,.5f);
+            live.Step(Dt);
+            fx.Flush(live.tick);
+            Require(live.shots.Count == 0 && lightning.Count == 0 && fx.major.All(b => b.size == 0),
+                "Unaffordable land emitted lightning");
+            Debug.Log($"TideChecks: sniper sound matched one breach and {hits-1} strikes, friendly/neutral/insufficient HP, replay reset and identical combat OK");
+        }
+
+        static void CheckSparkPixels(Battle battle, ParticleTrails trails, Vector2 center)
+        {
+            using var field = new StarFluid();
+            var previous = RenderTexture.active;
+            var effects = battle.effects;
+            var sample = new Texture2D(280,280,TextureFormat.RGB24,false);
+            try
+            {
+                Color32[] Read(BattleEffects sink)
+                {
+                    battle.effects = sink;
+                    var surface = (RenderTexture)trails.Composite(battle,field.Render(battle),field.Cells);
+                    RenderTexture.active = surface;
+                    Vector2 p = center * (surface.width/(float)Battle.GridSize);
+                    sample.ReadPixels(new Rect((int)p.x-140, surface.height-(int)p.y-140,280,280),0,0);
+                    RenderTexture.active = previous;
+                    return sample.GetPixels32();
+                }
+                Color32[] before = Read(null), after = Read(effects);
+                int bright = 0;
+                for (int n = 0; n < before.Length; ++n)
+                {
+                    int dx = n%280-140, dy = n/280-140;
+                    if (dx*dx+dy*dy < 35*35) continue;
+                    if (after[n].b - before[n].b > 48 && after[n].g - before[n].g > 40) ++bright;
+                }
+                Require(bright > 120, $"Missing GPU lightning outside the sniper head ({bright} pixels)");
+                Require(after.SequenceEqual(Read(effects)), "Repainting a frozen tick changed its particle pattern");
+                effects.Intensity = .34f;
+                var soft = Read(effects);
+                effects.Intensity = 1;
+                Require(soft.Sum(c => (int)c.b) < after.Sum(c => (int)c.b) && after.SequenceEqual(Read(effects)),
+                    "Changing particle intensity must update a paused field and restore the same pattern");
+                Debug.Log($"TideChecks: GPU sniper arcs light {bright} pixels outside the head, frozen repaint and intensity OK");
+            }
+            finally
+            {
+                battle.effects = effects;
+                RenderTexture.active = previous;
+                UnityEngine.Object.DestroyImmediate(sample);
+            }
+        }
+
         static void CheckSnipe()
         {
             var match = EmptyRange(0);
+            // No capture cost: only flight time can reduce damage, even on a rebound.
+            Array.Fill(match.cells, 1u);
+            int launches = 0;
+            match.effects = new BattleEffects();
+            match.effects.Sound = e =>
+            {
+                if (e.kind == BattleEffects.Kind.Launch) ++launches;
+            };
             match.commander = 0;
             match.aimPoint = new Vector2(.9f, .13f);
             BaseState origin = match.bases[0];
@@ -274,8 +516,10 @@ namespace Tide
             }
 
             // Change direction only on the last charging tick, then turn back.
+            Require(launches == 0, "Sniper launch sound during charge");
             match.aimPoint = new Vector2(.13f, .9f);
             match.Step(Dt);
+            Require(launches == 1, "Expected one sound on sniper release");
             Require(!shot.Charging && shot.age == 0 && shot.dir == Vector2.up &&
                 shot.launchDir == shot.dir, "Sample direction on release");
             for (int i = 0; i < Battle.SwarmCount; ++i)
@@ -300,14 +544,76 @@ namespace Tide
             Require(Mathf.Abs(flightSpeed - 1.95f / 4) < .0001f, "Sniper speed at 1x");
             Debug.Log($"TideChecks: sniper at 1x {flightSpeed:F4} arena widths per second");
             Require(near < 1e-5f && far > .010f && max <= .01251f, "Incorrect orbit radius");
-            int bounces = 0;
-            for (int i = 0; i < Mathf.CeilToInt(3.2f/(shot.speed*Dt)) && match.shots.Contains(shot); ++i)
+            float diagonal = Mathf.Sqrt(2f) / Battle.SnipeSpeed;
+            foreach (float distance in new[] { 0f, 1f, 1.5f, 2f, 2.5f, 3f })
+            {
+                double expected = Math.Min(1, (3 - distance) / 2);
+                Require(Math.Abs(Battle.SnipePower(distance * diagonal) - expected) < 1e-6,
+                    $"Wrong sniper damage at {distance} diagonals");
+            }
+            int flightTicks = Mathf.CeilToInt(3 * diagonal / Dt);
+            for (int i = 22; i < flightTicks - 1; ++i)
             {
                 match.Step(Dt);
-                bounces = Mathf.Max(bounces, shot.bounces);
+                double power = Math.Min(1, (3 - (i + 1) * Dt / diagonal) / 2);
+                Require(match.shots.Contains(shot) && Math.Abs(shot.energy / 16777216 - power) < 1e-5,
+                    $"Sniper power on flight tick {i+1} after {shot.bounces} reflections");
             }
-            Require(bounces >= 3, "Missing sniper reflections");
-            Debug.Log($"TideChecks: charge, aim and reflections OK. Near {near}, far {far}, max {max}");
+            Require(shot.bounces >= 3, "Expected multiple sniper reflections");
+            Array.Fill(match.cells, 2u);
+            match.Step(Dt);
+            Require(match.shots.Count == 0 && shot.energy == 0 && match.tick == ticks + flightTicks &&
+                match.cells.All(c => c == 2u), "Expired sniper should vanish before painting or hitting");
+            Require(launches == 1, "Reflection replayed the sniper launch sound");
+            Debug.Log($"TideChecks: charge={ticks} ticks, flight={flightTicks} ticks, bounces={shot.bounces}, linear sniper damage 100/75/50/25/0% OK");
+        }
+
+        static void CheckSnipeRange()
+        {
+            // Both bare turrets are at the farthest pair of corners. A
+            // correctly aimed shot must still reach the exposed enemy core.
+            var duel = new Battle(33, new Balance { ammo = 0, shield = 0 }) { commander = 0 };
+            duel.aimPoint = duel.bases[3].p;
+            Array.Fill(duel.cells, 4u);
+            duel.Redeem(0, Skill.Snipe, 6000000, Vector2.zero, false);
+            for (int i = 0; i < 135 && duel.bases[3].alive; ++i) duel.Step(Dt);
+            Require(!duel.bases[3].alive, "Sniper expired before a direct diagonal hit");
+
+            // The first 60 flight ticks cover 975 cells without wall contacts.
+            // Every captured tile costs 8, including those past the former threshold.
+            const double budget = 120000000;
+            foreach (uint owner in new uint[] { 2, 0, 1 })
+            {
+                var match = EmptyRange(0);
+                Array.Fill(match.cells, owner);
+                match.Redeem(0, Skill.Snipe, budget, Vector2.zero, false);
+                var sniper = match.shots.Single();
+                sniper.age = 0;
+                sniper.p = Vector2.one * .04f;
+                sniper.dir = sniper.launchDir = Vector2.one.normalized;
+                foreach (var p in sniper.members) p.p = sniper.p;
+                for (int i = 0; i < 60; ++i) match.Step(Dt);
+                int taken = owner == 1 ? 0 : match.cells.Count(c => (c & 7) == 1);
+                Require((owner == 1 || taken > 0) && budget - sniper.energy == 8 * taken,
+                    $"Wrong sniper capture cost on owner {owner}");
+                // Continue on friendly ground. Decay must preserve previous losses.
+                double remaining = sniper.energy;
+                Array.Fill(match.cells, 1u);
+                int expiry = Mathf.CeilToInt(Battle.SnipeLife / Dt);
+                for (int i = 60; i < expiry; ++i)
+                {
+                    match.Step(Dt);
+                    if (i + 1 < expiry)
+                        Require(Math.Abs(sniper.energy / remaining - Battle.SnipePower(sniper.age)) < 1e-6,
+                            "Time decay refunded or double-counted capture losses");
+                }
+                Require(match.shots.Count == 0, "Missed sniper outlived its flight window");
+                match.Redeem(0, Skill.Snipe, 1000000, Vector2.zero, false);
+                var next = match.shots.Single();
+                Require(next.Charging && next.bounces == 0 && next.maxAge == Battle.SnipeLife &&
+                    Math.Abs(next.members.Sum(p => p.energy) - 1000000) < .01, "Pooled sniper inherited decay");
+                Debug.Log($"TideChecks: sniper owner={owner}, captured={taken}, spent={budget-remaining}, timeout OK");
+            }
         }
     }
 }

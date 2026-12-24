@@ -19,6 +19,8 @@ namespace Tide
         public double value;
         public Vector2 p, v, old;
         public float radius;
+        // The ×4 opening excludes both solid divider rails.
+        internal bool IsHeavy => 2f * radius > PinTable.Slots[1].Clearance;
     }
 
     public sealed class PipeLight
@@ -47,8 +49,9 @@ namespace Tide
 
         private const float PinRadius = 5f;
         private const float DividerRadius = 2.5f;
-        private const float Gravity = 200f;
-        private const float GrowthGravity = Gravity * 1.25f;
+        private const float GrowthGravity = 250f * 1.25f;
+        private const float HeavyGravity = GrowthGravity * 1.25f;
+        private const float BounceScale = .5f;
         private const float MaxSpeed = 460f;
 
         // Keep the clearances in proportion to large marbles. The space saved
@@ -101,12 +104,13 @@ namespace Tide
             public double value;
         }
 
-        private struct PendingRedeem
+        internal struct SkillFlight
         {
             public int team;
             public Skill skill;
             public double amount;
             public Vector2 point;
+            public double start, due;
         }
 
         private struct PendingImpact
@@ -196,13 +200,19 @@ namespace Tide
         // A deathrattle bypasses the skill belt and has no floor impact point.
         public Action<int, Skill, double, Vector2, bool> Redeem;
         public Action<int, Vector2, int> Impact;
+        internal Action<SkillFlight> Landed;
+        internal IReadOnlyList<SkillFlight> Flights => _flights;
+        internal float Progress(SkillFlight flight) =>
+            (float)((_elapsed - flight.start) / (flight.due - flight.start));
 
         private readonly System.Random _rng;
+        private readonly System.Random _delayRng;
         private readonly bool[] _dead;
         private readonly List<BallMeta> _ballMeta;
         private readonly List<PipeMeta> _pipeMeta;
         private readonly List<QueuedLaunch> _queue;
-        private readonly List<PendingRedeem> _pendingRedeems;
+        private readonly List<SkillFlight> _flights = new(16);
+        private readonly List<SkillFlight> _landings = new(4);
         private readonly List<PendingImpact> _pendingImpacts;
 
         private double _elapsed;
@@ -216,6 +226,7 @@ namespace Tide
         public PinTable(int seed)
         {
             _rng = new System.Random(seed);
+            _delayRng = new System.Random(seed ^ 0x1f37cb);
 
             pins = new[]
             {
@@ -245,7 +256,6 @@ namespace Tide
             _ballMeta = new List<BallMeta>(64);
             _pipeMeta = new List<PipeMeta>(64);
             _queue = new List<QueuedLaunch>(64);
-            _pendingRedeems = new List<PendingRedeem>(16);
             _pendingImpacts = new List<PendingImpact>(64);
 
             offset = 0f;
@@ -286,7 +296,7 @@ namespace Tide
             double warmup = WarmupDoublings * Math.Exp(-elapsed / WindWarmup);
             _liftMass = Math.Pow(2.0, LiftExponent + _sizeShift - warmup);
             WindProgress = (float)((WarmupDoublings - warmup + _sizeShift) / (WarmupDoublings + GrowthDoublings));
-            _pendingRedeems.Clear();
+            _landings.Clear();
             _pendingImpacts.Clear();
 
             // Belt scroll wrapped to [0, 330).
@@ -413,14 +423,20 @@ namespace Tide
                 }
             }
 
-            Action<int, Skill, double, Vector2, bool> redeemHandler = Redeem;
-            if (redeemHandler != null)
+            foreach (var landing in _landings)
             {
-                for (int i = 0; i < _pendingRedeems.Count; i++)
-                {
-                    PendingRedeem ev = _pendingRedeems[i];
-                    if (!IsDead(ev.team)) redeemHandler(ev.team, ev.skill, ev.amount, ev.point, false);
-                }
+                if (!IsDead(landing.team)) Landed?.Invoke(landing);
+            }
+
+            // A later marble can arrive first. Remove before invoking callbacks
+            // so an elimination during a cast cannot also collect that value.
+            while (_flights.Count > 0)
+            {
+                int last = _flights.Count - 1;
+                SkillFlight ev = _flights[last];
+                if (ev.due > _elapsed) break;
+                _flights.RemoveAt(last);
+                Redeem?.Invoke(ev.team, ev.skill, ev.amount, ev.point, false);
             }
         }
 
@@ -435,6 +451,13 @@ namespace Tide
             // Each unpaid marble is in exactly one place. Return pipes already
             // hold the multiplied value, even before the next launcher cycle.
             double total = 0.0;
+
+            for (int i = _flights.Count - 1; i >= 0; i--)
+            {
+                if (_flights[i].team != team) continue;
+                total += _flights[i].amount;
+                _flights.RemoveAt(i);
+            }
 
             for (int i = balls.Count - 1; i >= 0; i--)
             {
@@ -489,7 +512,7 @@ namespace Tide
                 {
                     meta.impactCooldown -= dt;
                 }
-                m.v.y += GrowthGravity * dt;
+                m.v.y += (m.IsHeavy ? HeavyGravity : GrowthGravity) * dt;
                 ApplyAirCushion(m, meta.lift, dt);
 
                 // Clamp speed to prevent tunneling or runaway energy.
@@ -539,13 +562,21 @@ namespace Tide
                     balls.RemoveAt(i);
                     _ballMeta.RemoveAt(i);
                     EnqueueLaunch(team, BaseValue);
-                    _pendingRedeems.Add(new PendingRedeem
+                    // Lock the belt result now. The transfer follows the same
+                    // match clock as the board, including pause, speed and seek.
+                    var flight = new SkillFlight
                     {
                         team = team,
                         skill = landed,
                         amount = amount,
-                        point = hitPoint
-                    });
+                        point = hitPoint,
+                        start = _elapsed,
+                        due = _elapsed + (2.0 + 2.0 * _delayRng.NextDouble()) * TideGame.BasePace
+                    };
+                    int insert = _flights.Count;
+                    while (insert > 0 && _flights[insert - 1].due <= flight.due) --insert;
+                    _flights.Insert(insert, flight);
+                    if (Landed != null) _landings.Add(flight);
                     continue;
                 }
 
@@ -607,7 +638,7 @@ namespace Tide
 
         private void ResolveWalls(Marble m, ref BallMeta meta)
         {
-            const float restitution = 0.75f;
+            const float restitution = 0.75f * BounceScale;
             float minX = LeftWall + m.radius;
             float maxX = RightWall - m.radius;
             float minY = TopWall + m.radius;
@@ -656,7 +687,7 @@ namespace Tide
 
         private void ResolvePins(Marble m, ref BallMeta meta)
         {
-            const float restitution = 0.78f;
+            const float restitution = 0.78f * BounceScale;
 
             for (int i = 0; i < pins.Length; i++)
             {
@@ -703,12 +734,13 @@ namespace Tide
                         m.v.x += nudgeSide * NextRange(38f, 65f);
                     }
 
-                    // Ensure lively separation off pegs.
+                    // Scale the minimum rebound too, including low-speed hits.
+                    const float minRebound = 55f * BounceScale;
                     float outVn = m.v.x * nx + m.v.y * ny;
-                    if (outVn < 55f)
+                    if (outVn < minRebound)
                     {
-                        m.v.x += nx * (55f - outVn);
-                        m.v.y += ny * (55f - outVn);
+                        m.v.x += nx * (minRebound - outVn);
+                        m.v.y += ny * (minRebound - outVn);
                     }
 
                     if (-vn > 18f)
@@ -722,7 +754,7 @@ namespace Tide
 
         private void ResolveCapsules(Marble m, ref BallMeta meta)
         {
-            const float restitution = 0.72f;
+            const float restitution = 0.72f * BounceScale;
 
             for (int i = 0; i < _capsules.Length; i++)
             {
@@ -774,7 +806,7 @@ namespace Tide
                     // Rubber caps send marbles that hit the lip back into play.
                     if (c.isDividerTop && t == 0 && ny < -.12f)
                     {
-                        float extra = Mathf.Max(0, 200f + vn * restitution);
+                        float extra = Mathf.Max(0, 200f * BounceScale + vn * restitution);
                         m.v.x += nx * extra;
                         m.v.y += ny * extra;
                     }
@@ -843,7 +875,7 @@ namespace Tide
 
         private void ResolveBallCollisions()
         {
-            const float restitution = 0.85f;
+            const float restitution = 0.85f * BounceScale;
             int count = balls.Count;
 
             for (int i = 0; i < count; i++)

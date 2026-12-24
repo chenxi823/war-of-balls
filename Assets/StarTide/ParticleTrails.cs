@@ -48,6 +48,7 @@ namespace Tide
         }
 
         readonly List<Swarm> _swarms = new List<Swarm>(8);
+        readonly BattleParticles _effects = new BattleParticles();
         readonly Stack<Swarm> _free = new Stack<Swarm>();
         readonly CommandBuffer _commands = new CommandBuffer { name = "StarTide particle trails" };
         readonly MaterialPropertyBlock _props = new MaterialPropertyBlock();
@@ -56,6 +57,10 @@ namespace Tide
         ComputeBuffer _gpu;
         Stroke[] _strokes = new Stroke[8192];
         int _count;
+        int _renderedTick = -1;
+        Battle _renderedBattle;
+        BattleEffects _renderedEffects;
+        float _renderedIntensity;
 
         public ParticleTrails()
         {
@@ -71,6 +76,9 @@ namespace Tide
 
         public void Reset()
         {
+            _renderedTick = -1;
+            _renderedBattle = null;
+            _renderedEffects = null;
             foreach (var swarm in _swarms)
             {
                 swarm.owner = null;
@@ -185,6 +193,11 @@ namespace Tide
 
         public Texture Composite(Battle battle, Texture background, ComputeBuffer cells)
         {
+            // IMGUI often repaints the same tick twice at 1x, and continually
+            // while paused. Reuse the composite until simulation or view changes.
+            if (battle == _renderedBattle && battle.tick == _renderedTick &&
+                battle.effects == _renderedEffects && (battle.effects?.Intensity ?? 1f) == _renderedIntensity &&
+                _surface.IsCreated()) return _surface;
             _count = 0;
             DrawLights(battle);
             foreach (Shot s in battle.shots)
@@ -206,23 +219,33 @@ namespace Tide
                 }
             }
             foreach (Swarm swarm in _swarms) DrawSwarm(swarm, battle.time);
-            if (_count == 0) return background;
+            if (_effects.Prepare(battle) == 0 && _count == 0) return background;
 
-            if (_gpu == null || _gpu.count < _count)
+            if (_count > 0 && (_gpu == null || _gpu.count < _count))
             {
                 _gpu?.Release();
                 _gpu = new ComputeBuffer(_strokes.Length, 32, ComputeBufferType.Structured);
             }
             if (_count != 0) _gpu.SetData(_strokes, 0, 0, _count);
+            if (!_surface.IsCreated()) _surface.Create();
             _commands.Clear();
             _commands.Blit(background, _surface);
             _commands.SetRenderTarget(_surface);
-            _props.SetBuffer("_Strokes", _gpu);
+            _props.Clear();
             _props.SetFloat("_PixelSize", 1f / Resolution);
-            _props.SetBuffer("_Cells", cells);
             _props.SetInt("_GridSize", Battle.GridSize);
-            _commands.DrawProcedural(Matrix4x4.identity, _material, 0, MeshTopology.Triangles, 6, _count, _props);
+            if (_count > 0)
+            {
+                _props.SetBuffer("_Strokes", _gpu);
+                _props.SetBuffer("_Cells", cells);
+                _commands.DrawProcedural(Matrix4x4.identity, _material, 0, MeshTopology.Triangles, 6, _count, _props);
+            }
+            _effects.Draw(_commands, _material, _props);
             Graphics.ExecuteCommandBuffer(_commands);
+            _renderedTick = battle.tick;
+            _renderedBattle = battle;
+            _renderedEffects = battle.effects;
+            _renderedIntensity = battle.effects?.Intensity ?? 1f;
             return _surface;
         }
 
@@ -236,6 +259,7 @@ namespace Tide
         {
             Reset();
             _commands.Release();
+            _effects.Dispose();
             _gpu?.Release();
             _surface.Release();
             DestroyAsset(_surface);

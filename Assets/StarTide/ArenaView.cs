@@ -32,20 +32,35 @@ namespace Tide
 
         readonly Texture2D _shieldTex, _filaments, _disc, _orbRim, _orbSpecks, _glowTex, _shockTex;
         readonly Texture2D _dotTex, _shardTex, _shieldIconTex, _bulletsIconTex;
+        readonly Texture2D _reticle, _lens;
 
         readonly ParticleTrails _particles = new ParticleTrails();
+        internal readonly BattleEffects Effects = new BattleEffects();
         readonly float[] _dispShieldA = { 1f, 1f, 1f, 1f };
         readonly string[] _shieldTxt = new string[4], _ammoTxt = new string[4];
         readonly double[] _lastShieldVal = { -1, -1, -1, -1 }, _lastAmmoVal = { -1, -1, -1, -1 };
         float _lastTime = -1f;
         bool _disposed;
-        GUIStyle _shieldStyle, _ammoStyle, _orbStyle;
+        static readonly Color DefenseGold = new Color(1f, .78f, .28f);
+        GUIStyle _shieldStyle, _ammoStyle, _defenseAmmoStyle, _orbStyle;
         readonly GUIContent _tmpContent = new GUIContent();
 
         public ArenaView()
         {
             _shieldTex = MakeField(384, false);
             _filaments = MakeField(384, true);
+            _reticle = MakeReticle(448);
+            _lens = Bake(448,240,(u,v) =>
+            {
+                // The front half of the tilted accretion disc crosses the
+                // planet. Its back half is hidden by the body.
+                float x = 2*u-1, y = 1-2*v;
+                float r = Mathf.Sqrt(x*x + 1.34f*y*y);
+                float d = Mathf.Abs(r-.898f);
+                float alpha = .64f*Mathf.Exp(-d*78) + .17f*Mathf.Exp(-d*17);
+                alpha += .33f*Mathf.Exp(-Mathf.Abs(r-.825f)*140);
+                return new Color(1,1,1,alpha*Smooth(-.07f,.06f,y));
+            });
             _disc = Bake(128,128,(u,v) => new Color(1,1,1,
                 Smooth(.995f,.963f,new Vector2(u*2-1,v*2-1).magnitude)));
             _orbRim = Bake(320,320,(u,v) => {
@@ -68,12 +83,17 @@ namespace Tide
             _bulletsIconTex = MakeBulletsIcon(36);
         }
 
-        internal void SampleParticles(Battle battle) => _particles.Sample(battle);
+        internal void SampleParticles(Battle battle)
+        {
+            Effects.Flush(battle.tick);
+            _particles.Sample(battle);
+        }
 
         internal void Reset()
         {
             _lastTime = -1f;
             _particles.Reset();
+            Effects.Reset();
             for (int team = 0; team < 4; team++)
                 _lastShieldVal[team] = _lastAmmoVal[team] = -1;
         }
@@ -185,6 +205,7 @@ namespace Tide
                 }
 
                 Color tint = TeamCol[i], ice = TeamRim[i];
+                bool defending = b.defenseAim.HasValue && b.ammo > 0;
                 float sa = _dispShieldA[i];
                 if (sa > .01f)
                 {
@@ -193,6 +214,7 @@ namespace Tide
                     DrawCentered(_shieldTex,cx,cy,d,d,WithA(tint,sa));
                     GUI.matrix = Rotated(gm, targetAng,cx,cy);
                     DrawCentered(_filaments,cx,cy,d,d,WithA(ice,.88f*sa));
+                    DrawCentered(_reticle,cx,cy,d,d,WithA(ice,.97f*sa));
                     GUI.matrix = gm;
                 }
 
@@ -200,8 +222,15 @@ namespace Tide
                 float pulse = 1-sa;
                 DrawCentered(_glowTex,cx,cy,32,32,WithA(tint,.30f+pulse*(.32f+.22f*Mathf.Sin(6*t))));
                 GUI.matrix = Rotated(gm,targetAng,cx,cy);
-                DrawTex(new Rect(cx,cy-1.4f,17,2.8f),Texture2D.whiteTexture,tint);
-                DrawCentered(_dotTex,cx+17,cy,3.4f,3.4f,ice);
+                DrawTex(new Rect(cx,cy-1.92f,16.6f,3.84f),Texture2D.whiteTexture,new Color(.03f,.06f,.13f));
+                DrawTex(new Rect(cx,cy-1.35f,17,2.7f),Texture2D.whiteTexture,tint);
+                DrawTex(new Rect(cx+6,cy-.44f,10,.88f),Texture2D.whiteTexture,ice);
+                DrawCentered(_dotTex,cx+17,cy,4.3f,4.3f,TeamHot[i]);
+                if (defending)
+                {
+                    DrawTex(new Rect(cx+9,cy-2.65f,7,.95f),Texture2D.whiteTexture,DefenseGold);
+                    DrawTex(new Rect(cx+9,cy+1.7f,7,.95f),Texture2D.whiteTexture,DefenseGold);
+                }
                 GUI.matrix = gm;
                 float absorbed = Mathf.Clamp01(1 - (t - b.lastLightTime) / (.16f * TideGame.BasePace));
                 if (absorbed > 0)
@@ -225,8 +254,9 @@ namespace Tide
                 // An orb can travel back across its own launcher. Keep the pair together
                 // and move it clear of the ball for the duration of the overlap.
                 Vector2 anchor = CounterAnchor(battle, new Vector2(cx,cy));
-                DrawBadge(_shieldIconTex, _shieldTxt[i], _shieldStyle, anchor.x, anchor.y - 11.4f, 11f, ice, b.shield > 0.0 ? 1f : 0.48f);
-                DrawBadge(_bulletsIconTex, _ammoTxt[i], _ammoStyle, anchor.x, anchor.y + 11.4f, 10.5f, ice, 0.96f);
+                DrawBadge(_shieldIconTex, _shieldTxt[i], _shieldStyle, anchor.x, anchor.y - 13.6f, 11f, ice, b.shield > 0.0 ? 1f : 0.56f);
+                DrawBadge(_bulletsIconTex, _ammoTxt[i], defending ? _defenseAmmoStyle : _ammoStyle,
+                    anchor.x, anchor.y + 13.6f, 10.5f, defending ? DefenseGold : ice, 0.96f);
             }
         }
 
@@ -302,6 +332,8 @@ namespace Tide
                 DrawCentered(_orbRim,x,y,d,d,TeamCol[s.team]);
                 GUI.matrix = Rotated(viewport,s.age*43,x,y);
                 DrawCentered(_orbSpecks,x,y,d,d,WithA(TeamRim[s.team],.65f));
+                GUI.matrix = Rotated(viewport,(-.42f+.1f*Mathf.Sin(s.age))*Mathf.Rad2Deg,x,y);
+                DrawCentered(_lens,x,y,r*3.5f,r*1.86f,WithA(TeamHot[s.team],.92f));
                 GUI.matrix = viewport;
                 DrawCentered(_shockTex,x,y,r*2.5f,r*2.5f,WithA(TeamRim[s.team],.61f));
 
@@ -338,6 +370,7 @@ namespace Tide
             if (_shieldStyle != null) return;
             _shieldStyle = new GUIStyle(GUI.skin.label) { alignment = TextAnchor.MiddleLeft, fontStyle = FontStyle.Bold, fontSize = 10, padding = new RectOffset(), margin = new RectOffset(), clipping = TextClipping.Overflow, normal = { textColor = Color.white } };
             _ammoStyle = new GUIStyle(_shieldStyle) { fontSize = 10 };
+            _defenseAmmoStyle = new GUIStyle(_ammoStyle) { normal = { textColor = DefenseGold } };
             _orbStyle = new GUIStyle(_shieldStyle) { alignment = TextAnchor.MiddleCenter, fontSize = 14 };
         }
 
@@ -366,6 +399,7 @@ namespace Tide
             Kill(_shieldTex); Kill(_filaments); Kill(_disc); Kill(_orbRim); Kill(_orbSpecks);
             Kill(_glowTex); Kill(_shockTex); Kill(_dotTex); Kill(_shardTex);
             Kill(_shieldIconTex); Kill(_bulletsIconTex);
+            Kill(_reticle); Kill(_lens);
         }
 
         static void Kill(Texture2D t)
@@ -422,6 +456,23 @@ namespace Tide
                 halo += .157f * Smooth(.025f,.031f,line) * Smooth(-.30f,-.025f,d);
             }
             return new Color(1,1,1,Mathf.Clamp01(edge+halo));
+        });
+
+        // A broken outer bearing scale follows the barrel. The continuous
+        // inner glow still marks the actual shield collision radius.
+        static Texture2D MakeReticle(int s) => Bake(s,s,(u,v) =>
+        {
+            float x = 2*u-1, y = 2*v-1;
+            float r = Mathf.Sqrt(x*x + y*y);
+            if (r < .79f || r > .95f) return Color.clear;
+            float a = Mathf.Abs(Mathf.Atan2(y,x));
+            float arc = Mathf.Repeat(a*3/Mathf.PI+.5f,1)-.5f;
+            float ink = Smooth(.007f,.001f,Mathf.Abs(r-.828f))*Smooth(.34f,.30f,Mathf.Abs(arc))*.76f;
+            float tick = Mathf.Abs(Mathf.Repeat(arc*12+.5f,1)-.5f);
+            ink += Smooth(.085f,.024f,tick)*Smooth(.016f,.01f,Mathf.Abs(r-.848f))*.6f;
+            if (a < .16f)
+                ink += Smooth(.014f,.006f,Mathf.Abs(r-.921f+.56f*a))*Smooth(.16f,.13f,a);
+            return new Color(1,1,1,Mathf.Clamp01(ink));
         });
 
         static Texture2D MakeGlow(int s) => Bake(s, s, (u, v) =>

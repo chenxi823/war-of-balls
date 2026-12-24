@@ -27,6 +27,7 @@ sysinfo.txt
 
 # Local references, captures and test runs
 /example/
+/music resource/
 /[Ss]creenshots/
 /[Cc]aptures/
 /.ops/*

@@ -24,6 +24,7 @@ public static class TideChecks
             if (++seed==20) EditorApplication.update-=Run;
             var pins=new PinTable(seed);
             var battle=new Battle(seed);
+            battle.BeginOpening();
             battle.Killed=pins.Kill; battle.Bonus=pins.Bonus;
             int count=0,deathrattles=0;double max=0;
             var kinds=new int[5];
@@ -31,19 +32,16 @@ public static class TideChecks
                 count++;if(deathrattle)deathrattles++;max=Math.Max(max,x);kinds[(int)s]++;
                 battle.Redeem(t,s,x,p,deathrattle);
             };
-            float finish=0;
-            for(int f=0;f<60*1520;f++){
+            for(int f=0;f<60*1520 && battle.winner<0;f++){
                 pins.Step(1f/120);pins.Step(1f/120);
                 battle.Step(1f/60);
-                if(battle.winner>=0 && finish==0) finish=battle.time;
-                if(finish>0 && battle.time>=finish+12)break;
             }
             int alive=0;
             foreach(var b in battle.bases){
                 if(b.alive)alive++;
                 if(double.IsNaN(b.shield+b.hp+b.ammo+b.share))throw new Exception("bad base state in seed "+seed);
             }
-            File.AppendAllText("Captures/tournament.csv",FormattableString.Invariant($"{seed},{finish / TideGame.BasePace:F2},{battle.winner},{alive},{count},{deathrattles},{max},{string.Join("/",kinds)}\n"));
+            File.AppendAllText("Captures/tournament.csv",FormattableString.Invariant($"{seed},{battle.winnerAt / TideGame.BasePace:F2},{battle.winner},{alive},{count},{deathrattles},{max},{string.Join("/",kinds)}\n"));
         }
         EditorApplication.update+=Run;
     }

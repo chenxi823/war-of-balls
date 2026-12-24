@@ -31,6 +31,7 @@ namespace Tide
             _seed = _shader.FindKernel("SeedBoundary");
             _jump = _shader.FindKernel("Jump");
             _render = _shader.FindKernel("Render");
+            _shader.SetTexture(_render, "_Sky", Resources.Load<Texture2D>("EclipseSky"));
             _shader.SetInt("_Size", Size);
             _shader.SetVector("_TrailSeconds", new Vector4(Battle.ShortTrail, Battle.StormTrail, Battle.OrbTrail, 0));
 

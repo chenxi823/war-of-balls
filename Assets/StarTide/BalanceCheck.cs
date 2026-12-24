@@ -23,6 +23,7 @@ namespace Tide
                 int seed = i+1;
                 var table = new PinTable(seed);
                 var match = new Battle(seed, settings);
+                match.BeginOpening();
                 int[] exits = new int[3];
                 int firstBreak = 0, index = 0;
                 int deathrattles = 0;

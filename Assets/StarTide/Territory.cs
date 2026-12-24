@@ -22,21 +22,33 @@ namespace Tide
         internal const int GunFadeTicks = 3;
         internal readonly List<(Vector2 point, int team, int tick)> gunEnds = new(24);
 
-        // Spend a round from the point of impact outwards. Even a weak round
-        // claims the contact cell first, and excess HP never buys penetration.
-        // The radius caps the footprint even when the round has excess HP.
-        internal const int GunCaptureRadius = 16;
+        // Use the energy left at impact, so a bounce also costs capture range.
+        // 75,000 HP is one fresh shot from a 180M magazine. Above that scale
+        // each doubling adds about four cells of radius, up to 48.
+        const int BaseGunCaptureRadius = 16;
+        internal const int MaxGunCaptureRadius = 48;
+        internal static double GunCaptureRadius(double energy) =>
+            Math.Min(MaxGunCaptureRadius, BaseGunCaptureRadius + 4 * Math.Log(1 + energy / 75000, 2));
+
         static readonly Vector2Int[] GunPatch = MakeGunPatch();
 
         static Vector2Int[] MakeGunPatch()
         {
-            var offsets = new List<Vector2Int>();
-            for (int y = -GunCaptureRadius; y <= GunCaptureRadius; ++y)
-            for (int x = -GunCaptureRadius; x <= GunCaptureRadius; ++x)
-                if (x*x + y*y <= GunCaptureRadius * GunCaptureRadius)
-                    offsets.Add(new Vector2Int(x, y));
-            offsets.Sort((a, b) => a.sqrMagnitude.CompareTo(b.sqrMagnitude));
-            return offsets.ToArray();
+            // Sort the original disk separately to preserve the tie order for
+            // low-energy shots that run out partway through a ring.
+            var inner = new List<Vector2Int>();
+            var outer = new List<Vector2Int>();
+            for (int y = -MaxGunCaptureRadius; y <= MaxGunCaptureRadius; ++y)
+            for (int x = -MaxGunCaptureRadius; x <= MaxGunCaptureRadius; ++x)
+            {
+                int d2 = x*x + y*y;
+                if (d2 > MaxGunCaptureRadius * MaxGunCaptureRadius) continue;
+                (d2 <= BaseGunCaptureRadius * BaseGunCaptureRadius ? inner : outer).Add(new Vector2Int(x, y));
+            }
+            inner.Sort((a, b) => a.sqrMagnitude.CompareTo(b.sqrMagnitude));
+            outer.Sort((a, b) => a.sqrMagnitude.CompareTo(b.sqrMagnitude));
+            inner.AddRange(outer);
+            return inner.ToArray();
         }
 
         bool AtGunFront(int x, int y, Shot s)
@@ -56,8 +68,11 @@ namespace Tide
             int cx = index % GridSize, cy = index / GridSize;
             if (AtGunFront(cx, cy, s))
             {
+                double radius = GunCaptureRadius(s.energy);
+                int radiusSq = (int)(radius * radius);
                 foreach (var offset in GunPatch)
                 {
+                    if (offset.sqrMagnitude > radiusSq) break;
                     int x = cx + offset.x, y = cy + offset.y;
                     if ((uint)x >= GridSize || (uint)y >= GridSize) continue;
                     int tile = y*GridSize + x;
@@ -103,6 +118,7 @@ namespace Tide
                 _area[next]++;
                 cells[index] = next;
                 TrackOwnership(index, next);
+                effects?.Capture(index, s, owner);
             }
             if (strength > 0)
             {

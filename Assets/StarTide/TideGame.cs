@@ -35,7 +35,6 @@ namespace Tide
         private const float TableDt = 1f / 120f;
         // Simulation seconds per clock second at 1x. Keep both physics steps fixed.
         public const float BasePace = .5f;
-        private const float ResultsDelaySeconds = 13f;
         private const float ControlsShowSeconds = 3f;
 
         private const float StripW = 672f;
@@ -72,7 +71,7 @@ namespace Tide
         private bool _paused;
         private bool _muted;
         private bool _hudVisible = true;
-        private bool _showingResults;
+        private bool ShowingResults => _battle != null && _battle.winner >= 0;
         private float _resultsElapsed;
 
         private float _simAcc;
@@ -164,7 +163,7 @@ namespace Tide
 
             HandleHotkeys();
             if (_page != Page.Match) return;
-            if (_showingResults)
+            if (ShowingResults)
             {
                 UpdateReport();
                 return;
@@ -197,31 +196,32 @@ namespace Tide
 
             int maxSteps = Mathf.Max(8, Mathf.CeilToInt(rate * 6f));
             int steps = 0;
-            bool enteredResults = false;
-
             while (_simAcc >= BattleDt && steps < maxSteps)
             {
                 _simAcc -= BattleDt;
                 steps++;
-
-                _table.Step(TableDt);
-                _table.Step(TableDt);
-                _battle.Step(BattleDt);
-                _arena.SampleParticles(_battle);
-
-                if (_battle.winner != -1 && (_battle.time - _battle.winnerAt) >= ResultsDelaySeconds)
+                StepMatch(true);
+                if (ShowingResults)
                 {
-                    enteredResults = true;
+                    _simAcc = 0f;
                     break;
                 }
             }
+        }
 
-            if (enteredResults)
-            {
-                _showingResults = true;
-                _resultsElapsed = 0f;
-                _simAcc = 0f;
-            }
+        // Resolve the entire volley, including simultaneous eliminations and
+        // deathrattles, before either live play or a seek checks for a winner.
+        private void StepMatch(bool sampleParticles)
+        {
+            _table.Step(TableDt);
+            _table.Step(TableDt);
+            _battle.Step(BattleDt);
+            if (sampleParticles) _arena.SampleParticles(_battle);
+        }
+
+        private void LateUpdate()
+        {
+            _sound?.Update(_battle, _paused || ShowingResults, _speed);
         }
 
         private void OnGUI()
@@ -239,12 +239,12 @@ namespace Tide
             {
                 GUI.matrix = Matrix4x4.identity;
                 ComputeViewport(out float scale, out float offX, out float offY);
-                DrawBackdrop(offX, offY);
+                DrawBackdrop();
                 GUI.matrix = Matrix4x4.TRS(new Vector3(offX, offY, 0f), Quaternion.identity, new Vector3(scale, scale, 1f));
                 GUI.color = Color.white;
                 if (_battle != null && _page != Page.Launch)
                 {
-                    if (!_showingResults || _resultsElapsed < .6f)
+                    if (!ShowingResults || _resultsElapsed < .6f)
                     {
                         var ui = GUI.matrix;
                         MatchViewport(out float fit, out var origin);
@@ -253,11 +253,11 @@ namespace Tide
                         DrawLightMeters();
                         _pinView.Draw(_table, _battle.time);
                         DrawLevelAwards();
-                        if (_page == Page.Match && !_showingResults) DrawAim();
+                        if (_page == Page.Match && !ShowingResults) DrawAim();
                         GUI.matrix = ui;
                         GUI.color = Color.white;
                     }
-                    if (_showingResults)
+                    if (ShowingResults)
                     {
                         _results.Draw(_battle, _resultsElapsed);
                         if (_page == Page.Match && _hudVisible) DrawReportActions();
@@ -268,6 +268,8 @@ namespace Tide
                     }
                 }
                 DrawFrontEnd(scale, offX, offY);
+                if (!_muted && _music > 0 && _sound != null)
+                    DrawNowPlaying(scale, offX, offY, _sound.Music.Title, _sound.Music.NoticeAge);
                 PlayCheck.draws++;
             }
             finally
@@ -312,22 +314,22 @@ namespace Tide
             _seed = seed > 0 ? seed : GeneratePositiveSeed();
             Debug.Log($"Tide seed={_seed} speed={_speed} seek={seekSeconds}");
             _paused = false;
-            _showingResults = false;
             _resultsElapsed = 0f;
             _simAcc = 0f;
             _fastForwarding = false;
             _cachedSeconds = -1;
             _cachedSeed = int.MinValue;
-            Array.Clear(_eta, 0, _eta.Length);
 
             _table = new PinTable(_seed);
             _battle = new Battle(_seed) { commander = _player };
+            _battle.BeginOpening();
             // Keep the baked textures and GPU buffers between rounds.
             if (_territory == null) _territory = new StarFluid();
             if (_arena == null) _arena = new ArenaView();
             else _arena.Reset();
             if (_pinView == null) _pinView = new PinView(_font);
             else _pinView.Reset();
+            ApplyParticleLevel();
             if (_results == null) _results = new Results();
             else _results.Reset();
 
@@ -336,6 +338,7 @@ namespace Tide
                 _sound.Muted = _muted;
             }
 
+            _table.Landed = OnTableLanded;
             _table.Redeem = OnTableRedeem;
             _table.Impact = OnTableImpact;
             _battle.Bonus = _table.Bonus;
@@ -345,12 +348,15 @@ namespace Tide
             {
                 FastForward(seekSeconds);
             }
+            _battle.effects = _arena.Effects;
+            _battle.effects.Sound = _sound.OnBurst;
         }
 
         private void DetachBattle()
         {
             if (_table != null)
             {
+                _table.Landed = null;
                 _table.Redeem = null;
                 _table.Impact = null;
                 _table = null;
@@ -358,8 +364,11 @@ namespace Tide
 
             if (_battle != null)
             {
+                if (_battle.effects != null) _battle.effects.Sound = null;
+                _sound?.Reset();
                 _battle.Bonus = null;
                 _battle.Killed = null;
+                _battle.effects = null;
                 _battle = null;
             }
         }
@@ -395,29 +404,18 @@ namespace Tide
         private void FastForward(float seekSeconds)
         {
             int targetTicks = Mathf.Max(0, Mathf.RoundToInt(seekSeconds * BasePace / BattleDt));
-            // Only the bright sniper filaments need a short history.
-            int trailStartTick = targetTicks - ParticleTrails.History;
+            // Skip visual work until the last visible particle lifetimes.
+            int trailStartTick = Mathf.Max(0, targetTicks - Mathf.Max(ParticleTrails.History, BattleEffects.History));
             _fastForwarding = true;
             try
             {
                 for (int tick = 0; tick < targetTicks; tick++)
                 {
-                    if (_battle.winner != -1 && (_battle.time - _battle.winnerAt) >= ResultsDelaySeconds)
+                    if (tick == trailStartTick) _battle.effects = _arena.Effects;
+                    StepMatch(tick >= trailStartTick);
+                    if (ShowingResults)
                     {
-                        _showingResults = true;
-                        _resultsElapsed = (targetTicks - tick) * BattleDt / BasePace;
-                        break;
-                    }
-
-                    _table.Step(TableDt);
-                    _table.Step(TableDt);
-                    _battle.Step(BattleDt);
-
-                    bool hitResults = _battle.winner != -1 && (_battle.time - _battle.winnerAt) >= ResultsDelaySeconds;
-                    if (tick >= trailStartTick) _arena.SampleParticles(_battle);
-                    if (hitResults)
-                    {
-                        _showingResults = true;
+                        // Only the report clock advances beyond the winning tick.
                         _resultsElapsed = (targetTicks - 1 - tick) * BattleDt / BasePace;
                         break;
                     }
@@ -430,17 +428,17 @@ namespace Tide
             }
         }
 
+        private void OnTableLanded(PinTable.SkillFlight flight)
+        {
+            if (_fastForwarding) return;
+            _pinView.Land(flight);
+            _sound?.Land(flight);
+        }
+
         private void OnTableRedeem(int team, Skill skill, double amount, Vector2 point, bool deathrattle)
         {
+            if (!deathrattle && _battle.winner != -1) return;
             _battle.Redeem(team, skill, amount, point, deathrattle);
-            if (!_fastForwarding)
-            {
-                if (!deathrattle) _pinView.Redeem(team, skill, amount, point);
-                if (_sound != null)
-                {
-                    _sound.Cast(team, skill, amount, point, deathrattle);
-                }
-            }
         }
 
         private void OnTableImpact(int team, Vector2 point, int kind)
@@ -459,10 +457,6 @@ namespace Tide
         {
             Debug.Log($"Tide eliminated={team} at={_battle.time:F2}");
             _table.Kill(team);
-            if (!_fastForwarding && _sound != null)
-            {
-                _sound.Kill(team);
-            }
         }
 
         private void HandleHotkeys()
@@ -523,7 +517,7 @@ namespace Tide
             else if ((screenPos - _lastMouseScreen).sqrMagnitude > 1f)
             {
                 _lastMouseScreen = screenPos;
-                if (_hudVisible && (_player < 0 || _showingResults || screenPos.y > Screen.height * 0.85f))
+                if (_hudVisible && (_player < 0 || ShowingResults || screenPos.y > Screen.height * 0.85f))
                 {
                     _controlsTimer = ControlsShowSeconds;
                 }

@@ -13,7 +13,7 @@ namespace Tide
         // Team order: red, green, blue, yellow (matches battle.bases[0..3]).
         private static readonly string[] TeamNames = { "红方", "绿方", "蓝方", "黄方" };
         private static readonly string[] SkillNames = { "风暴", "机枪", "护盾", "大球", "狙击" };
-        private static readonly string[] RadarLabels = { "领土占比", "总兑现", "额外弹珠", "护盾兑现", "进攻兑现", "生存时长" };
+        private static readonly string[] RadarLabels = { "生存时长", "总兑现", "进攻兑现", "护盾兑现", "额外弹珠" };
 
         private static readonly Color[] TeamMain =
         {
@@ -33,11 +33,10 @@ namespace Tide
 
         private static readonly Color TextPrimary = new Color(0.94f, 0.96f, 0.99f, 1f);
         private static readonly Color TextMuted = new Color(0.56f, 0.62f, 0.70f, 1f);
-        private static readonly Color TextDim = new Color(0.40f, 0.45f, 0.53f, 1f);
         private static readonly Color Hairline = new Color(1f, 1f, 1f, 0.11f);
         private static readonly Color TrackColor = new Color(1f, 1f, 1f, 0.08f);
 
-        private static readonly Vector2[] HexDirs = BuildHexDirs();
+        private static readonly Vector2[] RadarDirs = BuildRadarDirs();
 
         private Texture2D _bgTex;
         private Texture2D[] _bubbleTex;
@@ -65,16 +64,15 @@ namespace Tide
         private readonly int[] _rankOrder = { 0, 1, 2, 3 };
         private readonly string[] _strTotal = new string[4];
         private readonly string[] _strGlobalShare = new string[4];
-        private readonly string[] _strLandShare = new string[4];
         private readonly string[] _strBonus = new string[4];
         private readonly string[] _strBreaks = new string[4];
         private readonly string[] _strShieldSkill = new string[4];
         private readonly string[] _strOffense = new string[4];
         private readonly string[] _strEndClock = new string[4];
-        private readonly string[] _strEndTitle = new string[4];
+        private readonly string[] _strBreakLine = new string[4];
         private readonly string[,] _strSkillVal = new string[4, 5];
         private readonly string[,] _strSkillPct = new string[4, 5];
-        private readonly float[,] _radarNorm = new float[4, 6];
+        private readonly float[,] _radarNorm = new float[4, RadarLabels.Length];
         private readonly float[,] _skillFrac = new float[4, 5];
         private readonly string[] _strRankLine = new string[4];
         private string _strIntroSub = "";
@@ -131,7 +129,8 @@ namespace Tide
 
         public void Draw(Battle battle, float elapsed)
         {
-            if (_disposed || battle == null || battle.bases == null || battle.bases.Length < 4) return;
+            if (_disposed || battle == null || battle.bases == null || battle.bases.Length < 4 ||
+                battle.winner < 0 || battle.winner >= 4) return;
 
             EnsureStyles();
             EnsureSnapshot(battle);
@@ -228,7 +227,7 @@ namespace Tide
             DrawText(baseM, cx, 304f, 460f, 34f, TeamNames[w] + "胜出", 26f, new Color(light.r, light.g, light.b, alpha), _styleCenter, true);
             DrawText(baseM, cx, 334f, 560f, 20f, _strIntroSub, 10.5f, WithAlpha(TextMuted, alpha), _styleCenter, false);
 
-            // Crisp horizontal team standings strip sorted by finish order / share.
+            // Standings, ordered by time of elimination.
             float stripY = 382f;
             float cardW = 176f;
             float gap = 12f;
@@ -251,24 +250,25 @@ namespace Tide
                 GUI.color = new Color(1f, 1f, 1f, alpha);
                 GUI.DrawTexture(new Rect(x + 9f, stripY + 9f, 20f, 20f), _bubbleTex[t]);
 
-                DrawText(baseM, x + 34f, stripY + 12f, 70f, 16f, _strRankLine[k], 10f, WithAlpha(tl, alpha), _styleLeft, false);
-                DrawText(baseM, x + cardW - 8f, stripY + 12f, 72f, 16f, _strTotal[t], 10f, WithAlpha(TextPrimary, alpha), _styleRight, false);
-                DrawText(baseM, x + 34f, stripY + 27f, 68f, 14f, _strLandShare[t], 8.8f, WithAlpha(TextMuted, alpha), _styleLeft, false);
-                DrawText(baseM, x + cardW - 8f, stripY + 27f, 66f, 14f, _strEndClock[t], 8.8f, WithAlpha(TextDim, alpha), _styleRight, false);
+                DrawText(baseM, x + 34f, stripY + 19f, 56f, 18f, _strRankLine[k], 11f, WithAlpha(tl, alpha), _styleLeft, false);
+                DrawText(baseM, x + 86f, stripY + 12f, 32f, 14f, "总兑现", 8.8f, WithAlpha(TextMuted, alpha), _styleLeft, false);
+                DrawText(baseM, x + 86f, stripY + 27f, 32f, 14f, "生存", 8.8f, WithAlpha(TextMuted, alpha), _styleLeft, false);
+                DrawText(baseM, x + cardW - 9f, stripY + 12f, 49f, 16f, _strTotal[t], 10f, WithAlpha(TextPrimary, alpha), _styleRight, false);
+                DrawText(baseM, x + cardW - 9f, stripY + 27f, 49f, 14f, _strEndClock[t], 9.2f, WithAlpha(TextPrimary, alpha), _styleRight, false);
             }
         }
 
         // =====================================================================
-        // Page 1: 六维表现 (Radar Chart from actual metrics, ref 1369.jpg)
+        // Page 1: 五维表现
         // =====================================================================
 
         private void DrawRadarPage(Matrix4x4 baseM, float alpha)
         {
-            DrawText(baseM, ArtW * 0.5f, 30f, 400f, 28f, "六维表现", 21f, WithAlpha(TextPrimary, alpha), _styleCenter, false);
-            DrawText(baseM, ArtW * 0.5f, 52f, 440f, 18f, "实际战况统计 · 淘汰或判胜时定格", 9.6f, WithAlpha(TextMuted, alpha), _styleCenter, false);
+            DrawText(baseM, ArtW * 0.5f, 30f, 400f, 28f, "五维表现", 21f, WithAlpha(TextPrimary, alpha), _styleCenter, false);
+            DrawText(baseM, ArtW * 0.5f, 52f, 440f, 18f, "各项数据以全场最高值为上限", 9.6f, WithAlpha(TextMuted, alpha), _styleCenter, false);
 
-            const float RadarY = 232f;
-            const float RadarR = 42f;
+            const float RadarY = 247f;
+            const float RadarR = 55f;
 
             for (int t = 0; t < 4; t++)
             {
@@ -283,35 +283,29 @@ namespace Tide
                 DrawText(baseM, cx + 12f, 91f, 62f, 22f, isWin ? TeamNames[t] + " 胜" : TeamNames[t], 12.2f, WithAlpha(light, alpha), _styleCenter, false);
 
                 // Radar grid & filled polygon (drawn via GL in current GUI.matrix coordinates).
-                DrawHexRadar(cx, RadarY, RadarR, t, alpha);
+                DrawRadar(cx, RadarY, RadarR, t, alpha);
 
-                // 6 real metric callouts arranged cleanly around hexagon with zero overlap.
-                // 0: Top (领土占比), 1: Top-Right (总兑现), 2: Bottom-Right (额外弹珠),
-                // 3: Bottom (护盾兑现), 4: Bottom-Left (进攻兑现), 5: Top-Left (生存时长)
-                DrawMetricCallout(baseM, cx, 134f, RadarLabels[0], _strLandShare[t], isWin ? light : TextPrimary, alpha, 92f);
-                DrawMetricCallout(baseM, cx + 73f, 184f, RadarLabels[1], _strTotal[t], light, alpha, 62f);
-                DrawMetricCallout(baseM, cx + 73f, 274f, RadarLabels[2], _strBonus[t], TextPrimary, alpha, 62f);
-                DrawMetricCallout(baseM, cx, 316f, RadarLabels[3], _strShieldSkill[t], TextPrimary, alpha, 92f);
-                DrawMetricCallout(baseM, cx - 73f, 274f, RadarLabels[4], _strOffense[t], TextPrimary, alpha, 62f);
-                DrawMetricCallout(baseM, cx - 73f, 184f, RadarLabels[5], _strEndClock[t], TextPrimary, alpha, 62f);
+                // Clockwise from the top vertex. Show the survival clock only once.
+                DrawText(baseM, cx, 129f, 110f, 16f, RadarLabels[0], 9.2f, WithAlpha(TextMuted, alpha), _styleCenter, false);
+                DrawText(baseM, cx, 155f, 130f, 28f, _strEndClock[t], 21f, WithAlpha(isWin ? light : main, alpha), _styleCenter, false);
+                DrawMetricCallout(baseM, cx + 78f, 218f, RadarLabels[1], _strTotal[t], light, alpha, 50f);
+                DrawMetricCallout(baseM, cx + 47f, 323f, RadarLabels[2], _strOffense[t], TextPrimary, alpha, 80f);
+                DrawMetricCallout(baseM, cx - 47f, 323f, RadarLabels[3], _strShieldSkill[t], TextPrimary, alpha, 80f);
+                DrawMetricCallout(baseM, cx - 78f, 218f, RadarLabels[4], _strBonus[t], TextPrimary, alpha, 50f);
 
-                // Horizontal divider, shield-break count, and freeze timestamp.
                 GUI.color = WithAlpha(Hairline, alpha);
-                GUI.DrawTexture(new Rect(cx - 78f, 344f, 156f, 1f), _whiteTex);
-
-                DrawText(baseM, cx, 358f, 120f, 16f, "破盾损失 " + _strBreaks[t] + " 次", 8.8f, WithAlpha(TextMuted, alpha), _styleCenter, false);
-                DrawText(baseM, cx, 378f, 110f, 16f, _strEndTitle[t], 9.2f, WithAlpha(TextDim, alpha), _styleCenter, false);
-                DrawText(baseM, cx, 405f, 130f, 28f, _strEndClock[t], 21f, WithAlpha(isWin ? light : main, alpha), _styleCenter, false);
+                GUI.DrawTexture(new Rect(cx - 78f, 361f, 156f, 1f), _whiteTex);
+                DrawText(baseM, cx, 389f, 150f, 18f, _strBreakLine[t], 10f, WithAlpha(TextMuted, alpha), _styleCenter, false);
             }
         }
 
         private void DrawMetricCallout(Matrix4x4 baseM, float cx, float cy, string label, string val, Color valColor, float alpha, float width)
         {
-            DrawText(baseM, cx, cy - 7f, width, 14f, label, 8.2f, WithAlpha(TextDim, alpha), _styleCenter, false);
+            DrawText(baseM, cx, cy - 8f, width, 14f, label, 8.8f, WithAlpha(TextMuted, alpha), _styleCenter, false);
             DrawText(baseM, cx, cy + 7f, width, 16f, val, 10.6f, WithAlpha(valColor, alpha), _styleCenter, false);
         }
 
-        private void DrawHexRadar(float cx, float cy, float R, int team, float alpha)
+        private void DrawRadar(float cx, float cy, float R, int team, float alpha)
         {
             Color main = TeamMain[team];
             Color light = TeamLight[team];
@@ -321,26 +315,26 @@ namespace Tide
                 _glMat.SetPass(0);
                 // OnGUI already applies the viewport transform to these GL vertices.
 
-                // Concentric hexagonal grid rings.
+                // Concentric grid rings.
                 GL.Begin(GL.LINES);
                 for (int ring = 1; ring <= 3; ring++)
                 {
                     float rr = R * (ring / 3f);
                     GL.Color(new Color(1f, 1f, 1f, (ring == 3 ? 0.16f : 0.08f) * alpha));
-                    for (int k = 0; k < 6; k++)
+                    for (int k = 0; k < RadarDirs.Length; k++)
                     {
-                        Vector2 a = HexDirs[k];
-                        Vector2 b = HexDirs[(k + 1) % 6];
+                        Vector2 a = RadarDirs[k];
+                        Vector2 b = RadarDirs[(k + 1) % RadarDirs.Length];
                         GL.Vertex3(cx + a.x * rr, cy + a.y * rr, 0f);
                         GL.Vertex3(cx + b.x * rr, cy + b.y * rr, 0f);
                     }
                 }
                 // Radial spokes.
                 GL.Color(new Color(1f, 1f, 1f, 0.08f * alpha));
-                for (int k = 0; k < 6; k++)
+                for (int k = 0; k < RadarDirs.Length; k++)
                 {
                     GL.Vertex3(cx, cy, 0f);
-                    GL.Vertex3(cx + HexDirs[k].x * R, cy + HexDirs[k].y * R, 0f);
+                    GL.Vertex3(cx + RadarDirs[k].x * R, cy + RadarDirs[k].y * R, 0f);
                 }
                 GL.End();
 
@@ -348,39 +342,39 @@ namespace Tide
                 GL.Begin(GL.TRIANGLES);
                 Color centerCol = new Color(main.r, main.g, main.b, 0.18f * alpha);
                 Color edgeCol = new Color(main.r, main.g, main.b, 0.36f * alpha);
-                for (int k = 0; k < 6; k++)
+                for (int k = 0; k < RadarDirs.Length; k++)
                 {
-                    int k2 = (k + 1) % 6;
+                    int k2 = (k + 1) % RadarDirs.Length;
                     float r1 = R * _radarNorm[team, k];
                     float r2 = R * _radarNorm[team, k2];
                     GL.Color(centerCol);
                     GL.Vertex3(cx, cy, 0f);
                     GL.Color(edgeCol);
-                    GL.Vertex3(cx + HexDirs[k].x * r1, cy + HexDirs[k].y * r1, 0f);
-                    GL.Vertex3(cx + HexDirs[k2].x * r2, cy + HexDirs[k2].y * r2, 0f);
+                    GL.Vertex3(cx + RadarDirs[k].x * r1, cy + RadarDirs[k].y * r1, 0f);
+                    GL.Vertex3(cx + RadarDirs[k2].x * r2, cy + RadarDirs[k2].y * r2, 0f);
                 }
                 GL.End();
 
                 // Glowing team polygon border.
                 GL.Begin(GL.LINES);
                 GL.Color(new Color(light.r, light.g, light.b, 0.92f * alpha));
-                for (int k = 0; k < 6; k++)
+                for (int k = 0; k < RadarDirs.Length; k++)
                 {
-                    int k2 = (k + 1) % 6;
+                    int k2 = (k + 1) % RadarDirs.Length;
                     float r1 = R * _radarNorm[team, k];
                     float r2 = R * _radarNorm[team, k2];
-                    GL.Vertex3(cx + HexDirs[k].x * r1, cy + HexDirs[k].y * r1, 0f);
-                    GL.Vertex3(cx + HexDirs[k2].x * r2, cy + HexDirs[k2].y * r2, 0f);
+                    GL.Vertex3(cx + RadarDirs[k].x * r1, cy + RadarDirs[k].y * r1, 0f);
+                    GL.Vertex3(cx + RadarDirs[k2].x * r2, cy + RadarDirs[k2].y * r2, 0f);
                 }
                 GL.End();
             }
 
             // Crisp bright vertex dots.
-            for (int k = 0; k < 6; k++)
+            for (int k = 0; k < RadarDirs.Length; k++)
             {
                 float rk = R * _radarNorm[team, k];
-                float vx = cx + HexDirs[k].x * rk;
-                float vy = cy + HexDirs[k].y * rk;
+                float vx = cx + RadarDirs[k].x * rk;
+                float vy = cy + RadarDirs[k].y * rk;
                 GUI.color = new Color(main.r, main.g, main.b, 0.50f * alpha);
                 GUI.DrawTexture(new Rect(vx - 5f, vy - 5f, 10f, 10f), _glowTex);
                 GUI.color = new Color(light.r, light.g, light.b, 0.95f * alpha);
@@ -395,7 +389,7 @@ namespace Tide
         private void DrawFirepowerPage(Matrix4x4 baseM, float alpha)
         {
             DrawText(baseM, ArtW * 0.5f, 28f, 420f, 28f, "阵营火力战报", 21f, WithAlpha(TextPrimary, alpha), _styleCenter, false);
-            DrawText(baseM, ArtW * 0.5f, 50f, 460f, 18f, "实际技能兑现统计 · 红 / 绿 / 蓝 / 黄", 9.6f, WithAlpha(TextMuted, alpha), _styleCenter, false);
+            DrawText(baseM, ArtW * 0.5f, 50f, 460f, 18f, "各技能占比按本方总兑现计算", 9.6f, WithAlpha(TextMuted, alpha), _styleCenter, false);
 
             float[] colX = { 216f, 388f, 560f, 732f };
             const float ColW = 148f;
@@ -403,7 +397,7 @@ namespace Tide
 
             // Left column labels.
             DrawText(baseM, 114f, 117f, 84f, 18f, "总兑现", 9.6f, WithAlpha(TextMuted, alpha), _styleRight, false);
-            DrawText(baseM, 114f, 140f, 84f, 16f, "全场占比", 8.8f, WithAlpha(TextDim, alpha), _styleRight, false);
+            DrawText(baseM, 114f, 140f, 84f, 16f, "兑现占比", 8.8f, WithAlpha(TextMuted, alpha), _styleRight, false);
 
             for (int s = 0; s < 5; s++)
             {
@@ -411,9 +405,8 @@ namespace Tide
                 DrawText(baseM, 114f, y, 84f, 18f, SkillNames[s], 9.8f, WithAlpha(TextMuted, alpha), _styleRight, false);
             }
 
-            DrawText(baseM, 114f, 368f, 84f, 16f, "破盾次数", 9.2f, WithAlpha(TextMuted, alpha), _styleRight, false);
-            DrawText(baseM, 114f, 391f, 84f, 16f, "额外弹珠", 9.2f, WithAlpha(TextMuted, alpha), _styleRight, false);
-            DrawText(baseM, 114f, 414f, 84f, 16f, "领土占比", 9.2f, WithAlpha(TextMuted, alpha), _styleRight, false);
+            DrawText(baseM, 114f, 377f, 84f, 16f, "被破盾次数", 9.6f, WithAlpha(TextMuted, alpha), _styleRight, false);
+            DrawText(baseM, 114f, 405f, 84f, 16f, "额外弹珠", 9.6f, WithAlpha(TextMuted, alpha), _styleRight, false);
 
             // Horizontal dividers spanning all columns.
             GUI.color = WithAlpha(Hairline, alpha);
@@ -461,10 +454,8 @@ namespace Tide
                     }
                 }
 
-                // Bottom real stat counts (breaks = own shield losses, bonus = extra marbles, share = territory).
-                DrawText(baseM, cx, 368f, ColW, 16f, _strBreaks[t], 9.8f, WithAlpha(TextPrimary, alpha), _styleCenter, false);
-                DrawText(baseM, cx, 391f, ColW, 16f, _strBonus[t], 9.8f, WithAlpha(TextPrimary, alpha), _styleCenter, false);
-                DrawText(baseM, cx, 414f, ColW, 16f, _strLandShare[t], 9.8f, WithAlpha(light, alpha), _styleCenter, false);
+                DrawText(baseM, cx, 377f, ColW, 16f, _strBreaks[t], 10.6f, WithAlpha(TextPrimary, alpha), _styleCenter, false);
+                DrawText(baseM, cx, 405f, ColW, 16f, _strBonus[t], 10.6f, WithAlpha(TextPrimary, alpha), _styleCenter, false);
             }
         }
 
@@ -490,7 +481,6 @@ namespace Tide
 
             _grandTotal = 0.0;
             double maxTotal = 1.0;
-            double maxLand = 0.01;
             double maxBonus = 1.0;
             double maxShieldSkill = 1.0;
             double maxOffense = 1.0;
@@ -520,39 +510,21 @@ namespace Tide
                 double shSkill = (b != null && b.totals != null && b.totals.Length > 2) ? SafePos(b.totals[2]) : 0.0;
                 double off = Math.Max(0.0, sum - shSkill);
                 double surv = (b != null && !b.alive && b.deathTime > 0f) ? b.deathTime : _endTime;
-                double land = b != null ? Mathf.Clamp01(b.share) : 0f;
                 double bon = b != null ? Math.Max(0, b.bonus) : 0;
 
                 _teamOffense[t] = off;
                 _teamSurvive[t] = surv;
 
                 if (sum > maxTotal) maxTotal = sum;
-                if (land > maxLand) maxLand = land;
                 if (bon > maxBonus) maxBonus = bon;
                 if (shSkill > maxShieldSkill) maxShieldSkill = shSkill;
                 if (off > maxOffense) maxOffense = off;
                 if (surv > maxSurvive) maxSurvive = surv;
             }
 
-            // Winner resolution: trust battle.winner, fallback to highest live share / total.
-            if (battle.winner >= 0 && battle.winner < 4)
-            {
-                _winnerIdx = battle.winner;
-            }
-            else
-            {
-                int best = 0;
-                float bestScore = -1f;
-                for (int t = 0; t < 4; t++)
-                {
-                    BaseState b = battle.bases[t];
-                    float sc = (b != null && b.alive ? 10f : 0f) + (b != null ? b.share : 0f);
-                    if (sc > bestScore) { bestScore = sc; best = t; }
-                }
-                _winnerIdx = best;
-            }
+            _winnerIdx = battle.winner;
 
-            // Sort rank order: winner first, then alive/latest deathTime, then land share.
+            // Use the match winner, then the latest elimination first.
             for (int i = 0; i < 4; i++) _rankOrder[i] = i;
             for (int i = 0; i < 3; i++)
             {
@@ -572,20 +544,18 @@ namespace Tide
                 BaseState b = battle.bases[t];
                 double sum = _teamTotal[t];
                 double gPct = _grandTotal > 0.0 ? (sum / _grandTotal) * 100.0 : 0.0;
-                double land = b != null ? Mathf.Clamp01(b.share) : 0f;
                 int bon = b != null ? Math.Max(0, b.bonus) : 0;
                 int brk = b != null ? Math.Max(0, b.breaks) : 0;
                 double shSkill = (b != null && b.totals != null && b.totals.Length > 2) ? SafePos(b.totals[2]) : 0.0;
 
                 _strTotal[t] = FormatCompact(sum);
                 _strGlobalShare[t] = gPct.ToString("0.00") + "%";
-                _strLandShare[t] = (land * 100.0).ToString("0.00") + "%";
                 _strBonus[t] = bon.ToString();
                 _strBreaks[t] = brk.ToString();
                 _strShieldSkill[t] = FormatCompact(shSkill);
                 _strOffense[t] = FormatCompact(_teamOffense[t]);
                 _strEndClock[t] = FormatClock((float)_teamSurvive[t]);
-                _strEndTitle[t] = (t == _winnerIdx) ? "判胜时刻" : ((b != null && !b.alive) ? "淘汰时刻" : "终局时刻");
+                _strBreakLine[t] = "护盾被击破 " + _strBreaks[t] + " 次";
 
                 for (int s = 0; s < 5; s++)
                 {
@@ -597,12 +567,11 @@ namespace Tide
                 }
 
                 // Normalized radar polygon radii (0.14 minimum so polygon stays legible even at 0).
-                _radarNorm[t, 0] = Mathf.Lerp(0.14f, 1.0f, (float)(land / maxLand));
+                _radarNorm[t, 0] = Mathf.Lerp(0.14f, 1.0f, (float)(_teamSurvive[t] / maxSurvive));
                 _radarNorm[t, 1] = Mathf.Lerp(0.14f, 1.0f, (float)(sum / maxTotal));
-                _radarNorm[t, 2] = Mathf.Lerp(0.14f, 1.0f, (float)(bon / maxBonus));
+                _radarNorm[t, 2] = Mathf.Lerp(0.14f, 1.0f, (float)(_teamOffense[t] / maxOffense));
                 _radarNorm[t, 3] = Mathf.Lerp(0.14f, 1.0f, (float)(shSkill / maxShieldSkill));
-                _radarNorm[t, 4] = Mathf.Lerp(0.14f, 1.0f, (float)(_teamOffense[t] / maxOffense));
-                _radarNorm[t, 5] = Mathf.Lerp(0.14f, 1.0f, (float)(_teamSurvive[t] / maxSurvive));
+                _radarNorm[t, 4] = Mathf.Lerp(0.14f, 1.0f, (float)(bon / maxBonus));
             }
 
             for (int k = 0; k < 4; k++)
@@ -610,9 +579,7 @@ namespace Tide
                 _strRankLine[k] = (k + 1) + ". " + TeamNames[_rankOrder[k]];
             }
 
-            _strIntroSub = "终局时刻 " + FormatClock(_endTime) +
-                           "  ·  领土占比 " + _strLandShare[_winnerIdx] +
-                           "  ·  总兑现 " + _strTotal[_winnerIdx];
+            _strIntroSub = "对局时长 " + FormatClock(_endTime) + "  ·  胜方总兑现 " + _strTotal[_winnerIdx];
         }
 
         private double RankKey(Battle battle, int t)
@@ -620,8 +587,7 @@ namespace Tide
             if (t == _winnerIdx) return 1e9;
             BaseState b = battle.bases[t];
             if (b == null) return 0.0;
-            if (b.alive) return 1e6 + b.share * 1000.0;
-            return b.deathTime * 10.0 + b.share;
+            return b.deathTime;
         }
 
         private static double SafePos(double v)
@@ -716,12 +682,12 @@ namespace Tide
         // Procedural Assets (Starfield, Glossy Faction Bubble, Faceted Crown)
         // =====================================================================
 
-        private static Vector2[] BuildHexDirs()
+        private static Vector2[] BuildRadarDirs()
         {
-            var dirs = new Vector2[6];
-            for (int i = 0; i < 6; i++)
+            var dirs = new Vector2[RadarLabels.Length];
+            for (int i = 0; i < dirs.Length; i++)
             {
-                float a = -Mathf.PI * 0.5f + i * (Mathf.PI / 3f);
+                float a = -Mathf.PI * 0.5f + i * (2f * Mathf.PI / dirs.Length);
                 dirs[i] = new Vector2(Mathf.Cos(a), Mathf.Sin(a));
             }
             return dirs;
