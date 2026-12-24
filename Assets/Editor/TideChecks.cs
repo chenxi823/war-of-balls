@@ -26,6 +26,8 @@ public static class TideChecks
             var battle=new Battle(seed);
             battle.BeginOpening();
             battle.Killed=pins.Kill; battle.Bonus=pins.Bonus;
+            battle.SuspendForRevive=pins.SuspendForRevive;
+            battle.ResumeAfterRevive=pins.ResumeAfterRevive;
             int count=0,deathrattles=0;double max=0;
             var kinds=new int[5];
             pins.Redeem=(t,s,x,p,deathrattle)=>{

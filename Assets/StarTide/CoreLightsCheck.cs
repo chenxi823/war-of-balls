@@ -53,6 +53,7 @@ namespace Tide
             Require(sum == 4 * 16, "extra marble was missing or duplicated");
 
             var green = match.bases[1];
+            for (int i = 1; i < 4; ++i) match.bases[i].reviveUsed = true;
             green.lights = 5999;
             green.hp = 0;
             for (int i = 0; i < 4*ticksPerSecond; ++i) match.Step(dt);

@@ -29,6 +29,7 @@ namespace Tide
         // Match the oblique accretion disk in EclipseSky.
         const float DiskTilt = -.25f;
         const float Tau = 2*Mathf.PI;
+        internal const float OrbBirthTime = .70f * TideGame.BasePace;
         readonly Sprite[] _sprites = new Sprite[8192];
         ComputeBuffer _buffer;
         int _count;
@@ -394,6 +395,51 @@ namespace Tide
             }
         }
 
+        // Three comet heads spiral into the moving rim. At the moment they
+        // meet it, the tilted disk lights up and ejects a ring of sparks.
+        // All phases use projectile age, including after a seek or a rebound.
+        internal static float OrbFlash(float phase) =>
+            Mathf.SmoothStep(0, 1, 1 - Mathf.Abs(phase - 1f/3) * 5);
+
+        void OrbBirth(Vector2 p, float r, Color team, float phase, float tilt)
+        {
+            float reach = Mathf.Clamp(r * 1.25f, 42, 96);
+            float focus = Mathf.Min(1, phase * 3);
+            float release = Mathf.Clamp01((phase * 3 - 1) * .5f);
+            float flash = OrbFlash(phase);
+            Color hot = Color.Lerp(team, Color.white, .63f);
+            if (release < .2f)
+            {
+                float pull = 1 - focus * focus;
+                float radius = r + reach * .8f * pull;
+                float power = 1 - release * 5;
+                for (int i = 0; i < 3; ++i)
+                {
+                    float a = tilt + i*Tau/3 + focus*(1.4f + focus);
+                    Spiral(p, radius, a, reach*.54f/radius, team, .83f*power);
+                    Vector2 ray = Axis(a);
+                    Star(p + ray * radius, Normal(ray), 26 + r*.22f, hot, 1.3f*power);
+                }
+            }
+            if (flash > 0)
+                Put(Form.Star, p, Axis(tilt), r*2 + reach*1.8f, r*1.3f, team, 2.3f * flash);
+            if (release <= 0) return;
+
+            float fade = Square(1 - release), expansion = 1 - fade;
+            Ring(p, r + reach*expansion, team, 1.4f*fade, tilt + release);
+            Ring(p, r + reach*1.58f*expansion, hot, .97f*fade, tilt, .33f + .2f*release);
+            int count = Mathf.CeilToInt(32 * _intensity);
+            for (int i = 0; i < count; ++i)
+            {
+                float speed = .64f + .68f * Mathf.Repeat(i*.75488f, 1);
+                Vector2 ray = Axis(i*2.39996f + tilt + .36f*release);
+                Vector2 pos = p + ray*(r + reach * expansion * speed);
+                var axis = ray * .96f + Normal(ray) * .28f;
+                Put(Form.Ember, pos, axis, (5 + 15*fade)*speed, 3.5f, team, 1.4f*fade);
+                if (i%4 == 0) Put(Form.Crystal, pos, axis, 6*speed, 3, hot, fade);
+            }
+        }
+
         void EmitLive(Battle battle)
         {
             float time = battle.time;
@@ -434,9 +480,11 @@ namespace Tide
                 else if (s.skill == Skill.Orb)
                 {
                     float r = s.radius*Battle.GridSize;
+                    float tilt = -.42f + .1f*Mathf.Sin(s.age);
+                    if (s.age < OrbBirthTime) OrbBirth(p, r, team, s.age/OrbBirthTime, tilt);
                     Put(Form.Corona,p,Axis(.62f*time),r*1.61f,r*1.61f,team,.91f,time);
                     // A tilted ring and infalling fragments outside the hitbox.
-                    Ring(p,r*1.57f,team,.74f,-.42f+.1f*Mathf.Sin(s.age),.46f);
+                    Ring(p,r*1.57f,team,.74f,tilt,.46f);
                     for (int j = 0; j < 32; j++)
                     {
                         float u = Mathf.Repeat(s.age*.82f+j*.381966f,1);

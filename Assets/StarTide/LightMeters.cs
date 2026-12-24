@@ -23,7 +23,8 @@ namespace Tide
                 float edge = top ? 0 : RefH;
                 float start = edge + dir * 37;
                 float y = top ? start : start - length;
-                Color tint = b.alive ? SideColors[team] : new Color(.35f,.44f,.54f);
+                bool eliminated = !b.alive && !b.Reviving;
+                Color tint = eliminated ? new Color(.35f,.44f,.54f) : SideColors[team];
                 float pulse = Mathf.Clamp01(1 - (_battle.time - b.lastLevelTime) / (.95f * BasePace));
                 float fill = length * b.lights / Battle.LightsPerLevel;
                 float tip = start + dir * fill;
@@ -68,17 +69,40 @@ namespace Tide
                 // Keep the level and count next to the corresponding core.
                 float gemY = edge + dir * 13;
                 float radius = 11.5f + 2f*pulse;
-                Box(new Rect(cx-radius,gemY-radius,2*radius,2*radius),Fade(Color.white,b.alive ? 1 : .32f),_gems[team]);
+                Box(new Rect(cx-radius,gemY-radius,2*radius,2*radius),Fade(Color.white,eliminated ? .32f : 1),_gems[team]);
                 if (pulse > 0) Spark(cx,gemY,24,Fade(tint,pulse));
                 string level = (1+b.bonus).ToString();
                 Word(new Rect(x,gemY-6,width,13),level,8.8f,Color.black,true);
                 Word(new Rect(x,gemY-6.6f,width,13),level,8.8f,Pearl,true);
                 Word(new Rect(x,edge+dir*28-6,width,12),b.lights.ToString(),8f,Color.Lerp(tint,Pearl,.6f),true);
                 // Count only absorbed lights. Round down so 5999/6000 never reads 100%.
-                string progress = !b.alive ? "出局" : pulse > 0 ? "+1" : $"{b.lights * 100 / Battle.LightsPerLevel}%";
+                string progress = b.Reviving ? "复活" : eliminated ? "出局" : pulse > 0 ? "+1" : $"{b.lights * 100 / Battle.LightsPerLevel}%";
                 Word(new Rect(x,edge+dir*229-6,width,12),progress,pulse > 0 ? 10f : 8.6f,Color.Lerp(tint,Pearl,.27f),true);
+                if (b.Reviving) DrawReviveTimer(b, tint);
             }
             GUI.color = Color.white;
+        }
+
+        // Draw last so passing orbs and the knockout flash can't hide the countdown.
+        private void DrawReviveTimer(BaseState b, Color tint)
+        {
+            Vector2 p = ArenaView.ToCanvas(b.p);
+            float remaining = b.ReviveRemaining;
+            float progress = Mathf.Clamp01(1 - remaining / BaseState.ReviveSeconds);
+            Box(new Rect(p.x-36,p.y-36,72,72),new Color(.08f,.12f,.22f,.95f),_gems[b.team]);
+            const int marks = 20;
+            for (int i = 0; i < marks; ++i)
+            {
+                float a = 360f * i / marks - 90f;
+                float rad = a * Mathf.Deg2Rad;
+                Stroke(p.x + 21 * Mathf.Cos(rad),p.y + 21 * Mathf.Sin(rad),3,a,1.6f,
+                    Fade(tint,i < progress * marks ? 1f : .23f));
+            }
+            float angle = (progress * 2 - .5f) * Mathf.PI;
+            Spark(p.x + 22.5f * Mathf.Cos(angle), p.y + 22.5f * Mathf.Sin(angle), 9, Pearl);
+            Word(new Rect(p.x-20,p.y-14,40,12),"复活",9,tint,true);
+            string seconds = Mathf.Max(.1f,remaining).ToString("0.0",System.Globalization.CultureInfo.InvariantCulture);
+            Word(new Rect(p.x-20,p.y-3,40,17),seconds + "s",12,Color.Lerp(tint,Pearl,.68f),true);
         }
 
         // The new marble enters the regular queue. Mark its colour at the

@@ -21,6 +21,7 @@ namespace Tide
             CheckShield();
             CheckWalls();
             CheckCore();
+            CheckRevival();
             CheckDeathrattle();
             CheckSlots();
             PinTable.CheckGrowth();
@@ -294,7 +295,59 @@ namespace Tide
             Array.Fill(match.cells, 1u); // Clear approach to the exposed core.
             Fire(match, 0, Skill.Gun, 10000, target.p - Vector2.right * .020f, Vector2.right);
             match.Step(Dt);
-            Require(!target.alive, "A direct pellet hit must destroy the exposed core");
+            Require(!target.alive && target.Reviving, "A direct pellet hit must put the first life into revival");
+        }
+
+        static void CheckRevival()
+        {
+            var table = new PinTable(27);
+            var match = new Battle(27, new Balance { ammo = 0 }) {
+                SuspendForRevive = table.SuspendForRevive,
+                ResumeAfterRevive = table.ResumeAfterRevive,
+                Killed = table.Kill
+            };
+            table.Redeem = match.Redeem;
+            void Tick()
+            {
+                table.Step(Dt / 2);
+                table.Step(Dt / 2);
+                match.Step(Dt);
+            }
+
+            // One large marble is in play, two 16s are still queued.
+            table.Step(Dt / 2);
+            var original = table.balls[0];
+            original.value = 1L << 30;
+            double expectedShield = (original.value + 2 * 16) / 2;
+            var home = match.bases[0];
+            const double ammo = 7654321;
+            home.ammo = ammo;
+            home.shield = home.hp = 0;
+            Tick();
+            Require(!home.alive && home.Reviving && home.reviveUsed && match.shots.Count == 0 &&
+                !table.balls.Contains(original), "First death should suspend growth without a deathrattle");
+            match.Step(0);
+            for (int i = 1; i < 60; ++i)
+            {
+                Tick();
+                Require(!home.alive && home.Reviving && home.ammo == ammo &&
+                    !table.balls.Exists(m => m.team == 0), "Early revival, ammunition use or relaunch");
+            }
+            Tick();
+            Require(home.alive && !home.Reviving && home.reviveUsed && home.hp == 20e6 &&
+                home.ammo == ammo, "Life or ammunition not restored at two seconds");
+            Equal(home.shield, expectedShield, "Revival shield must be half the pre-reset value, uncapped");
+
+            for (int i = 0; i < 60 && !table.balls.Exists(m => m.team == 0); ++i) Tick();
+            var fresh = table.balls.Find(m => m.team == 0);
+            Require(fresh != null && fresh != original && fresh.value == 16 && fresh.p.y < 60,
+                "Replacement did not leave the launcher at its base value");
+            home.shield = home.hp = 0;
+            Tick();
+            Require(!home.alive && !home.Reviving && !table.balls.Contains(fresh),
+                "Second death must permanently clear the team");
+            Equal(home.totals[(int)Skill.Orb], 3 * 16, "Only the reset marbles should fund the deathrattle");
+            Debug.Log("TideChecks: one revival after 60 ticks, half-value shield, retained ammo and reset launches OK");
         }
 
         static void CheckDeathrattle()
@@ -317,6 +370,7 @@ namespace Tide
             live.value = 1L << 36;
             double total = live.value + 128 + 16;
             var home = match.bases[0];
+            home.reviveUsed = true;
             home.hp = home.shield = 0;
             match.Step(Dt);
             Require(!table.balls.Exists(m => m.team == 0) && !table.pipes.Exists(p => p.team == 0) &&
@@ -344,7 +398,11 @@ namespace Tide
                 match = new Battle(seed) { commander = 0, aimPoint = Center };
                 match.Killed = table.Kill;
                 table.Redeem = match.Redeem;
-                for (int i = 0; i < 3; i++) match.bases[i].hp = match.bases[i].shield = 0;
+                for (int i = 0; i < 3; i++)
+                {
+                    match.bases[i].reviveUsed = true;
+                    match.bases[i].hp = match.bases[i].shield = 0;
+                }
                 match.Step(Dt);
                 Require(match.shots.Count == 3 && match.winner == 3, "Missing simultaneous deathrattle");
                 foreach (var s in match.shots)

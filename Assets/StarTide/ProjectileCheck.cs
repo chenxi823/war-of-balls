@@ -31,6 +31,7 @@ namespace Tide
             Battle.CheckCoreLights();
             CheckStorm();
             CheckStormTrail();
+            CheckOrbBirth();
             CheckSnipe();
             CheckSnipeRange();
             CheckSnipeEffects();
@@ -96,13 +97,41 @@ namespace Tide
             foreach (int dead in new[] { 0, 3, 4 })
             {
                 var b = new Battle(17, new Balance { limit = dead == 0 ? Dt : 100 });
-                for (int i = 0; i < dead; ++i) b.bases[i].hp = 0;
+                for (int i = 0; i < dead; ++i)
+                {
+                    b.bases[i].reviveUsed = true;
+                    b.bases[i].hp = 0;
+                }
                 b.Step(.1f);
                 b.Step(1f);
                 Require(b.tick == 1 && b.winner >= 0 && b.winnerAt == Dt && b.time == b.winnerAt &&
                     b.bases.Count(x => x.alive) == 1 && b.bases[b.winner].alive, "Match continued after victory");
             }
-            Debug.Log("TideChecks: knockout, time limit and simultaneous deaths freeze on the winning tick");
+
+            // Even a completely empty arena must wait for pending revivals.
+            foreach (int down in new[] { 3, 4 })
+            {
+                var b = new Battle(18, new Balance { ammo = 0 });
+                for (int i = 0; i < down; ++i) b.bases[i].hp = b.bases[i].shield = 0;
+                for (int i = 0; i < 60; ++i) b.Step(Dt);
+                Require(b.winner < 0 && b.bases.Count(x => x.Reviving) == down &&
+                    b.bases.Count(x => x.alive) == 4 - down, "Premature win during simultaneous revival");
+                b.Step(Dt);
+                Require(b.winner < 0 && b.bases.All(x => x.alive && !x.Reviving) &&
+                    b.bases.Count(x => x.reviveUsed) == down, "Revival was not independent per team");
+                for (int i = 0; i < 3; ++i) b.bases[i].hp = 0;
+                b.Step(Dt);
+                Require(b.winner == 3 && b.tick == 62, "A second knockout delayed the final result");
+            }
+
+            var timed = new Battle(19, new Balance { ammo = 0, limit = 2 * Dt });
+            timed.bases[0].hp = timed.bases[0].shield = 0;
+            timed.Step(Dt);
+            Require(timed.bases[0].Reviving, "Expected pending revival before the time limit");
+            timed.Step(1f);
+            Require(timed.tick == 2 && timed.winner >= 0 && timed.bases.Count(x => x.alive) == 1 &&
+                timed.bases.All(x => !x.Reviving), "A pending revival survived the time limit");
+            Debug.Log("TideChecks: simultaneous revivals, final knockout and time limit OK");
         }
 
         static void CheckRotation()
@@ -192,6 +221,29 @@ namespace Tide
                 if (b.team != team) b.p = Vector2.one * 10;
             }
             return match;
+        }
+
+        static void CheckOrbBirth()
+        {
+            var battle = EmptyRange(0);
+            battle.Redeem(0, Skill.Orb, 4194304, Vector2.zero, false);
+            var orb = battle.shots.Single();
+            var position = orb.p;
+            float radius = orb.radius;
+            battle.effects = new BattleEffects();
+            using var particles = new BattleParticles();
+            int gathering = particles.Prepare(battle);
+            battle.Step(0);
+            Require(particles.Prepare(battle) == gathering, "Paused orb birth advanced");
+            battle.effects.Intensity = .34f;
+            Require(particles.Prepare(battle) < gathering, "Orb birth ignored particle quality");
+            battle.effects.Intensity = 1;
+            orb.age = BattleParticles.OrbBirthTime * .55f;
+            int release = particles.Prepare(battle);
+            orb.age = BattleParticles.OrbBirthTime;
+            int cruising = particles.Prepare(battle);
+            Require(gathering > cruising && release > cruising && orb.p == position &&
+                orb.radius == radius && orb.energy == 4194304, "Orb birth lifetime or physics changed");
         }
 
         static void CheckStorm()
@@ -333,6 +385,7 @@ namespace Tide
                 "Shield should absorb the whole sniper volley silently");
 
             // The next volley breaks the weakened shield and reaches the exposed core.
+            match.bases[1].reviveUsed = true;
             match.bases[1].shield = 10000;
             match.Redeem(0, Skill.Snipe, 6000000, Vector2.zero, false);
             for (int i = 0; i < 160; ++i) match.Step(Dt);

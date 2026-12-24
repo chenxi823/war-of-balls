@@ -20,7 +20,7 @@ namespace Tide
         public Vector2 p, v, old;
         public float radius;
         // The ×4 opening excludes both solid divider rails.
-        internal bool IsHeavy => 2f * radius > PinTable.Slots[1].Clearance;
+        internal bool IsHeavy => !PinTable.Slots[1].Fits(radius);
     }
 
     public sealed class PipeLight
@@ -51,7 +51,11 @@ namespace Tide
         private const float DividerRadius = 2.5f;
         private const float GrowthGravity = 250f * 1.25f;
         private const float HeavyGravity = GrowthGravity * 1.25f;
+        private const float JetLiftScale = .9f;
+        private const float HeavyLiftScale = .85f;
         private const float BounceScale = .5f;
+        private const float ObstacleBounceScale = .8f;
+        private const float UpwardBounceScale = .65f;
         private const float MaxSpeed = 460f;
 
         // Keep the clearances in proportion to large marbles. The space saved
@@ -64,7 +68,7 @@ namespace Tide
 
         private const float LauncherX = 186f;
         private const float LauncherY = 36f;
-        private const float LauncherMaxAngle = 45f;
+        private const float LauncherMaxAngle = 65f;
         private const float LauncherOmega = 2.15f;
         private const float LaunchSpeed = 205f, LaunchVariation = 8f;
         private const float InitialLaunchInterval = 0.15f;
@@ -104,6 +108,8 @@ namespace Tide
             public double value;
         }
 
+        private enum LaunchState { Active, Reviving, Revived, Eliminated }
+
         internal struct SkillFlight
         {
             public int team;
@@ -126,6 +132,7 @@ namespace Tide
             public Vector2 b;
             public float r;
             public bool isDividerTop;
+            public float wallSide; // Only the two ×8 dividers face a flat wall.
         }
 
         // Clearance excludes the solid rails. The outer bank has one flat wall.
@@ -135,6 +142,7 @@ namespace Tide
             internal readonly Vector2 mouth, tip, foot, outerFoot;
             internal readonly int multiplier;
             internal float Clearance => right - left - (multiplier == 8 ? 1 : 2) * DividerRadius;
+            internal bool Fits(float radius) => 2f * radius <= Clearance;
 
             internal SlotDef(float x, float width, float topY, float bottomY,
                 float outerY, float mouthY, int factor, float duration, bool mirror)
@@ -175,7 +183,10 @@ namespace Tide
         {
             var rails = new List<Capsule>(2 * SlotCount);
             foreach (var slot in Slots)
-                rails.Add(new Capsule { a = slot.tip, b = slot.foot, r = DividerRadius, isDividerTop = true });
+                rails.Add(new Capsule {
+                    a = slot.tip, b = slot.foot, r = DividerRadius, isDividerTop = true,
+                    wallSide = slot.multiplier == 8 ? Mathf.Sign(slot.tip.x - CenterX) : 0f
+                });
             foreach (var slot in Slots)
                 rails.Add(new Capsule { a = slot.outerFoot, b = slot.foot, r = DividerRadius });
             return rails.ToArray();
@@ -189,7 +200,7 @@ namespace Tide
         {
             Skill.Storm,
             Skill.Gun,
-            Skill.Shield,
+            Skill.Storm,
             Skill.Orb,
             Skill.Snipe,
             Skill.Shield
@@ -207,7 +218,8 @@ namespace Tide
 
         private readonly System.Random _rng;
         private readonly System.Random _delayRng;
-        private readonly bool[] _dead;
+        private readonly LaunchState[] _launchState = new LaunchState[TeamCount];
+        private readonly int[] _relaunchCount = new int[TeamCount];
         private readonly List<BallMeta> _ballMeta;
         private readonly List<PipeMeta> _pipeMeta;
         private readonly List<QueuedLaunch> _queue;
@@ -252,7 +264,6 @@ namespace Tide
 
             balls = new List<Marble>(64);
             pipes = new List<PipeLight>(64);
-            _dead = new bool[TeamCount];
             _ballMeta = new List<BallMeta>(64);
             _pipeMeta = new List<PipeMeta>(64);
             _queue = new List<QueuedLaunch>(64);
@@ -440,22 +451,42 @@ namespace Tide
             }
         }
 
+        // The battle owns the two-second clock. Hold only the number of
+        // replacement marbles here, never their old values.
+        public double SuspendForRevive(int team)
+        {
+            if (team < 0 || team >= TeamCount || _launchState[team] != LaunchState.Active) return 0;
+            _launchState[team] = LaunchState.Reviving;
+            return ClearTeam(team, includeFlights: false, out _relaunchCount[team]);
+        }
+
+        public void ResumeAfterRevive(int team)
+        {
+            if (team < 0 || team >= TeamCount || _launchState[team] != LaunchState.Reviving) return;
+            _launchState[team] = LaunchState.Revived;
+            for (int i = 0; i < _relaunchCount[team]; ++i) EnqueueLaunch(team, BaseValue);
+            _relaunchCount[team] = 0;
+        }
+
         public void Kill(int team)
         {
-            if (team < 0 || team >= TeamCount || _dead[team])
-            {
-                return;
-            }
+            if (team < 0 || team >= TeamCount || _launchState[team] == LaunchState.Eliminated) return;
+            _launchState[team] = LaunchState.Eliminated;
+            _relaunchCount[team] = 0;
+            double total = ClearTeam(team, includeFlights: true, out _);
+            if (total > 0) Redeem?.Invoke(team, Skill.Orb, total, Vector2.zero, true);
+        }
 
-            _dead[team] = true;
-            // Each unpaid marble is in exactly one place. Return pipes already
-            // hold the multiplied value, even before the next launcher cycle.
-            double total = 0.0;
-
+        private double ClearTeam(int team, bool includeFlights, out int count)
+        {
+            double total = 0;
+            count = 0;
+            // A skill in flight has already left the growth area, and its
+            // replacement is already on the table. Only deathrattles collect it.
             for (int i = _flights.Count - 1; i >= 0; i--)
             {
                 if (_flights[i].team != team) continue;
-                total += _flights[i].amount;
+                if (includeFlights) total += _flights[i].amount;
                 _flights.RemoveAt(i);
             }
 
@@ -463,6 +494,7 @@ namespace Tide
             {
                 if (balls[i].team == team)
                 {
+                    ++count;
                     total += balls[i].value;
                     balls.RemoveAt(i);
                     _ballMeta.RemoveAt(i);
@@ -473,6 +505,7 @@ namespace Tide
             {
                 if (pipes[i].team == team)
                 {
+                    ++count;
                     total += pipes[i].value;
                     pipes.RemoveAt(i);
                     _pipeMeta.RemoveAt(i);
@@ -483,22 +516,18 @@ namespace Tide
             {
                 if (_queue[i].team == team)
                 {
+                    ++count;
                     total += _queue[i].value;
                     if (i < _initialPending) --_initialPending;
                     _queue.RemoveAt(i);
                 }
             }
 
-            if (total > 0) Redeem?.Invoke(team, Skill.Orb, total, Vector2.zero, true);
+            return total;
         }
 
         public void Bonus(int team)
         {
-            if (team < 0 || team >= TeamCount || _dead[team])
-            {
-                return;
-            }
-
             EnqueueLaunch(team, BaseValue);
         }
 
@@ -585,6 +614,7 @@ namespace Tide
 
             // Moving ball-ball elastic collisions.
             ResolveBallCollisions();
+            ResolveBlockedSlots();
         }
 
         // Finite work over the chute: slow arrivals can turn around while a fast
@@ -592,14 +622,18 @@ namespace Tide
         private static float LiftFactor(double value, double liftMass) =>
             (float)(2.0 / (1.0 + value / liftMass));
 
-        private static void ApplyAirCushion(Marble m, float lift, float dt)
+        private void ApplyAirCushion(Marble m, float lift, float dt)
         {
             float x = (m.p.x - CenterX) / CushionHalfWidth;
             if (Mathf.Abs(x) >= 1 || m.p.y <= CushionTop || m.p.y >= CushionBottom) return;
             float depth = (m.p.y - CushionTop) / (CushionBottom - CushionTop);
             float impulse = (480f + 680f * depth) * lift * (1f - .22f*x*x) * dt;
-            m.v.y -= impulse;
-            m.v.x += impulse * x * .28f;
+            // Split the jet outward even at the centre. Keep an incoming
+            // direction, using the seeded tie-break only for a vertical entry.
+            float side = x != 0f ? x : m.v.x;
+            if (side == 0f) side = _rng.Next(2) == 0 ? -1f : 1f;
+            m.v.y -= impulse * JetLiftScale * (m.IsHeavy ? HeavyLiftScale : 1f);
+            m.v.x += impulse * Mathf.Sign(side) * (.18f + .30f * Mathf.Abs(x));
         }
 
         private void UpdateAntiStuck(Marble m, ref BallMeta meta, float dt)
@@ -685,6 +719,19 @@ namespace Tide
             }
         }
 
+        // Tilt the rebound (including the tip nudge) without adding speed.
+        // Leave motion along the surface alone.
+        private static Vector2 ObstacleRebound(Vector2 bounce)
+        {
+            if (bounce.y < 0f)
+            {
+                float speedSq = bounce.sqrMagnitude;
+                bounce.y *= UpwardBounceScale;
+                bounce.x = Mathf.Sign(bounce.x) * Mathf.Sqrt(speedSq - bounce.y * bounce.y);
+            }
+            return bounce * ObstacleBounceScale;
+        }
+
         private void ResolvePins(Marble m, ref BallMeta meta)
         {
             const float restitution = 0.78f * BounceScale;
@@ -723,25 +770,23 @@ namespace Tide
                 float vn = m.v.x * nx + m.v.y * ny;
                 if (vn < 0f)
                 {
-                    float impulse = -(1f + restitution) * vn;
-                    m.v.x += nx * impulse;
-                    m.v.y += ny * impulse;
+                    var normal = new Vector2(nx, ny);
+                    var tangent = m.v - normal * vn;
+                    var bounce = normal * (-vn * restitution);
 
                     // Prevent dead-center balancing on top of a pin.
                     if (ny < -0.78f && Mathf.Abs(nx) < 0.14f)
                     {
                         float nudgeSide = _rng.Next(2) == 0 ? -1f : 1f;
-                        m.v.x += nudgeSide * NextRange(38f, 65f);
+                        bounce.x += nudgeSide * NextRange(38f, 65f);
                     }
 
                     // Scale the minimum rebound too, including low-speed hits.
                     const float minRebound = 55f * BounceScale;
-                    float outVn = m.v.x * nx + m.v.y * ny;
-                    if (outVn < minRebound)
-                    {
-                        m.v.x += nx * (minRebound - outVn);
-                        m.v.y += ny * (minRebound - outVn);
-                    }
+                    float outVn = Vector2.Dot(bounce, normal);
+                    if (outVn < minRebound) bounce += normal * (minRebound - outVn);
+                    // The lower pegs guide marbles onto the skill belt.
+                    m.v = tangent + (pin.y < CushionBottom ? ObstacleRebound(bounce) : bounce);
 
                     if (-vn > 18f)
                     {
@@ -750,6 +795,29 @@ namespace Tide
                     }
                 }
             }
+        }
+
+        private static void ReturnOverLip(Marble m, float inward)
+        {
+            m.v.y = Mathf.Min(m.v.y, -150f);
+            m.v.x = inward * 90f;
+        }
+
+        private static void GuideOuterLip(Marble m, Vector2 normal, float wallSide)
+        {
+            if (!Slots[0].Fits(m.radius))
+            {
+                ReturnOverLip(m, -wallSide);
+                return;
+            }
+
+            // A rubber kick towards the wall feeds the next hit on the same
+            // cap. Slide along the curve instead. Keep fast glancing exits,
+            // but give a near-stationary marble a small downhill push.
+            var downhill = new Vector2(-wallSide * normal.y, Mathf.Abs(normal.x));
+            float speed = Vector2.Dot(m.v, downhill);
+            const float minSlide = 35f;
+            m.v = downhill * (Mathf.Abs(speed) < minSlide ? minSlide : speed);
         }
 
         private void ResolveCapsules(Marble m, ref BallMeta meta)
@@ -799,16 +867,24 @@ namespace Tide
                 float vn = m.v.x * nx + m.v.y * ny;
                 if (vn < 0f)
                 {
-                    float impulse = -(1f + restitution) * vn;
-                    m.v.x += nx * impulse;
-                    m.v.y += ny * impulse;
+                    var normal = new Vector2(nx, ny);
+                    if (-vn > 20f)
+                        QueueImpact(m.team, new Vector2(cx + nx * c.r, cy + ny * c.r), 1, ref meta);
+
+                    if (t == 0f && nx * c.wallSide > 0f)
+                    {
+                        GuideOuterLip(m, normal, c.wallSide);
+                        continue;
+                    }
+
+                    var tangent = m.v - normal * vn;
+                    var bounce = normal * (-vn * restitution);
 
                     // Rubber caps send marbles that hit the lip back into play.
                     if (c.isDividerTop && t == 0 && ny < -.12f)
                     {
                         float extra = Mathf.Max(0, 200f * BounceScale + vn * restitution);
-                        m.v.x += nx * extra;
-                        m.v.y += ny * extra;
+                        bounce += normal * extra;
                     }
 
                     // Prevent balls balancing atop multiplier dividers.
@@ -823,13 +899,41 @@ namespace Tide
                         {
                             nudgeSide = _rng.Next(2) == 0 ? -1f : 1f;
                         }
-                        m.v.x += nudgeSide * NextRange(45f, 75f);
+                        bounce.x += nudgeSide * NextRange(45f, 75f);
                     }
 
-                    if (-vn > 20f)
-                    {
-                        QueueImpact(m.team, new Vector2(cx + nx * c.r, cy + ny * c.r), 1, ref meta);
-                    }
+                    m.v = tangent + ObstacleRebound(bounce);
+                }
+            }
+        }
+
+        // Resolving the rails separately can squeeze a fast marble between them.
+        // Check after ball separation so a second marble can't push it through.
+        private void ResolveBlockedSlots()
+        {
+            for (int i = 0; i < balls.Count; ++i)
+            {
+                Marble m = balls[i];
+                float reach = m.radius + DividerRadius;
+                if (Slots[0].Fits(m.radius) || m.p.y + reach < Slots[0].tip.y) continue;
+                foreach (var slot in Slots)
+                {
+                    if (m.p.x < slot.left || m.p.x > slot.right ||
+                        m.p.y > slot.foot.y || slot.Fits(m.radius)) continue;
+
+                    // Deepest legal centre: tangent to both the outside wall
+                    // (or rail) and the rounded tip of the inside rail.
+                    float dx = slot.Clearance + DividerRadius - m.radius;
+                    float limit = slot.tip.y - Mathf.Sqrt(reach * reach - dx * dx);
+                    if (m.p.y < limit) continue;
+
+                    float inward = slot.tip.x < CenterX ? 1f : -1f;
+                    m.p = new Vector2(slot.tip.x - inward * dx, limit);
+                    ReturnOverLip(m, inward);
+                    BallMeta meta = _ballMeta[i];
+                    QueueImpact(m.team, slot.tip, 1, ref meta);
+                    _ballMeta[i] = meta;
+                    break;
                 }
             }
         }
@@ -844,7 +948,7 @@ namespace Tide
             for (int s = 0; s < SlotCount; s++)
             {
                 SlotDef slot = Slots[s];
-                if (m.p.x >= slot.left && m.p.x <= slot.right && 2f*m.radius <= slot.Clearance)
+                if (m.p.x >= slot.left && m.p.x <= slot.right && slot.Fits(m.radius))
                 {
                     if (m.p.y >= slot.mouth.y - 6f && m.p.y <= slot.mouth.y + 12f && m.v.y > -20f)
                     {
@@ -1002,7 +1106,8 @@ namespace Tide
 
         private bool IsDead(int team)
         {
-            return team < 0 || team >= TeamCount || _dead[team];
+            return team < 0 || team >= TeamCount ||
+                _launchState[team] == LaunchState.Reviving || _launchState[team] == LaunchState.Eliminated;
         }
 
         private Skill SkillAt(float x)

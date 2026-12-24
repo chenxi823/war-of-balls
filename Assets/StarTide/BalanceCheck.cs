@@ -31,6 +31,8 @@ namespace Tide
                 double peakEarly = 0, peakMid = 0, peakLate = 0, biggestOrb = 0;
                 match.Killed = t => { table.Kill(t); if (index < exits.Length) exits[index++] = match.tick; };
                 match.Bonus = table.Bonus;
+                match.SuspendForRevive = table.SuspendForRevive;
+                match.ResumeAfterRevive = table.ResumeAfterRevive;
                 using var log = seed == 6 ? new StreamWriter("Captures/balance-seed6.csv") : null;
                 log?.WriteLine("seconds,team,skill,amount,deathrattle");
                 table.Redeem = (team, skill, value, pos, deathrattle) =>
@@ -61,7 +63,10 @@ namespace Tide
                     if (firstBreak == 0)
                         foreach (var b in match.bases) if (b.breaks > 0) { firstBreak = match.tick; break; }
                 }
-                if (match.winner < 0 || match.bases.Count(b => b.alive) != 1 || index != 3 || deathrattles != 3)
+                // An interrupted revival at the time limit holds no unpaid
+                // marbles and therefore cannot fire a final orb.
+                if (match.winner < 0 || match.bases.Count(b => b.alive) != 1 || index != 3 ||
+                    deathrattles > 3 || (deathrattles < 3 && match.time < settings.limit))
                     throw new Exception("Invalid winner in match " + seed);
                 foreach (var b in match.bases)
                     if (double.IsNaN(b.shield+b.hp+b.ammo+b.share) || b.shield < 0 || b.share < 0 || b.share > 1)

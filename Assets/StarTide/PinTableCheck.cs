@@ -60,18 +60,64 @@ namespace Tide
                 throw new Exception("Oversized marble missed its second gravity boost");
             giant.radius = Slots[1].Clearance * .5f;
             if (giant.IsHeavy) throw new Exception("An exact fit must use normal gravity");
+            giant.p = new Vector2(CenterX + CushionHalfWidth * .5f, (CushionTop + CushionBottom) * .5f);
+            giant.v = Vector2.zero;
+            heavy.ApplyAirCushion(giant, 1f, dt);
+            Vector2 normalWind = giant.v;
             giant.radius += .001f;
             if (!giant.IsHeavy) throw new Exception("A marble wider than the clear opening needs the heavy effect");
+            giant.v = Vector2.zero;
+            heavy.ApplyAirCushion(giant, 1f, dt);
+            if (normalWind.y >= 0 || Mathf.Abs(giant.v.y / normalWind.y - .85f) > .0001f ||
+                giant.v.x != normalWind.x)
+                throw new Exception("Heavy marbles need 15% less upward lift with unchanged lateral drift");
+
+            // At half width and half depth the old jet swept sideways at .14
+            // of its lift. The exact centre must also move a stationary ball.
+            float impulse = 820f * (1f - .22f * .25f) * dt;
+            if (Mathf.Abs(normalWind.y + .9f * impulse) > .001f || normalWind.x <= .14f * impulse)
+                throw new Exception("Expected less lift and more outward airflow");
+            giant.p.x = CenterX - CushionHalfWidth * .5f;
+            giant.v = Vector2.zero;
+            heavy.ApplyAirCushion(giant, 1f, dt);
+            if (Mathf.Abs(giant.v.x + normalWind.x) > .001f)
+                throw new Exception("Left and right airflow must be symmetric");
+            var jet = Range(GrowthDuration, BaseValue);
+            var centred = jet.balls[0];
+            centred.p = new Vector2(CenterX, 235);
+            centred.v = Vector2.zero;
+            for (int i = 0; i < 60; ++i) jet.Step(dt);
+            if (Mathf.Abs(centred.p.x - CenterX) < 2 * centred.radius)
+                throw new Exception("Marble bouncing vertically in the centre of the jet");
+
+            foreach (float side in new[] { -1f, 1f })
+            {
+                var launcher = new PinTable(19) { _launcherPhase = side * Mathf.PI / 2 - LauncherOmega * dt };
+                launcher._queue.Clear();
+                launcher.Step(dt);
+                launcher.SpawnMarble(0, BaseValue);
+                Vector2 v = launcher.balls[0].v;
+                if (Mathf.Abs(launcher.angle - side * 65f) > .001f ||
+                    Mathf.Abs(Mathf.Atan2(v.x, v.y) * Mathf.Rad2Deg - launcher.angle) > .001f)
+                    throw new Exception("Launcher arc and firing direction must reach both 65 degree limits");
+            }
             CheckBounce();
             CheckSkillDelay();
+            CheckReviveMarbles();
+
+            Vector2 Approach(int index, float height)
+            {
+                var slot = Slots[index];
+                float rail = index == 0 ? -DividerRadius/2 : index == 5 ? DividerRadius/2 : 0;
+                return new Vector2(slot.mouth.x + rail, slot.tip.y - height);
+            }
 
             void ThroughSlot(int index, double time, double value)
             {
                 var table = Range(time, value);
                 var slot = Slots[index];
                 var ball = table.balls[0];
-                float rail = index == 0 ? -DividerRadius/2 : index == 5 ? DividerRadius/2 : 0;
-                ball.p = new Vector2(slot.mouth.x + rail, slot.tip.y - 12);
+                ball.p = Approach(index, 12);
                 ball.v = new Vector2(0, 135);
                 for (int i = 0; i < 90 && table.pipes.Count == 0; i++) table.Step(dt);
                 double expected = value * slot.multiplier;
@@ -83,8 +129,58 @@ namespace Tide
                     throw new Exception("Return pipe lost value at slot " + index);
             }
 
+            // A fast marble just over the limit used to slide between the rails
+            // and sit on the floor, too wide to trigger the multiplier.
+            void RejectOversize(int index, double time, double value)
+            {
+                var table = Range(time, value);
+                var slot = Slots[index];
+                var ball = table.balls[0];
+                if (2 * ball.radius <= slot.Clearance) throw new Exception("Expected an oversized marble");
+                ball.p = Approach(index, 16);
+                ball.v = new Vector2(0, 310);
+                for (int i = 0; i < 60; ++i)
+                {
+                    table.Step(dt);
+                    if (ball.p.y > slot.tip.y || table.pipes.Count != 0 || ball.value != value)
+                        throw new Exception("Oversized marble entered slot " + index);
+                    if (ball.v.y < 0 && ball.p.y < slot.tip.y - ball.radius) return;
+                }
+                throw new Exception("Oversized marble stuck at slot " + index);
+            }
+
+            // The wall and the outside of the ×8 cap used to keep trading
+            // hits indefinitely, even for a marble just narrow enough to fit.
+            void CheckOuterCorner(int index, double value, bool fits)
+            {
+                var table = Range(120, value);
+                var ball = table.balls[0];
+                var slot = Slots[index];
+                float inward = index == 0 ? 1f : -1f;
+                if (slot.Fits(ball.radius) != fits) throw new Exception("Wrong corner test diameter");
+                ball.p = new Vector2(slot.outerFoot.x + inward * (ball.radius + 6), slot.tip.y - 21);
+                ball.v = new Vector2(-180 * inward, 150);
+                for (int i = 0; i < 60; ++i)
+                {
+                    table.Step(dt);
+                    if (table.pipes.Count != 0)
+                    {
+                        if (!fits || table.pipes[0].slot != index || table.pipes[0].value != value * 8)
+                            throw new Exception("Invalid corner payout");
+                        return;
+                    }
+                    if (!fits && (ball.p.x - slot.tip.x) * inward > 0 && ball.p.y < slot.tip.y - ball.radius)
+                        return;
+                }
+                throw new Exception("Marble trapped between wall and ×8 divider at slot " + index);
+            }
+
             for (int side = 0; side < 2; ++side)
             {
+                CheckOuterCorner(side == 0 ? 0 : 5, million, true);
+                CheckOuterCorner(side == 0 ? 0 : 5, 64 * million, false);
+                RejectOversize(side == 0 ? 1 : 4, 315, 128 * million);
+                RejectOversize(side == 0 ? 0 : 5, 60, million);
                 ThroughSlot(side == 0 ? 0 : 5, GrowthDuration, billion / 2);
                 ThroughSlot(side == 0 ? 1 : 4, lateTime, billion / 2);
                 ThroughSlot(side == 0 ? 2 : 3, GrowthDuration, 64 * billion);
@@ -119,6 +215,9 @@ namespace Tide
                 if (Mathf.Abs(speed - expected) > .001f)
                     throw new Exception($"Growth rebound {speed} != {expected}");
             }
+            var tilted = ObstacleRebound(new Vector2(60, -80));
+            Expect(tilted.magnitude, 80f);
+            if (tilted.x <= 60 || tilted.y >= 0) throw new Exception("Expected an outward rebound");
             var table = new PinTable(17);
             var meta = new BallMeta();
             var m = new Marble { radius = 4, p = new Vector2(24, 60), v = Vector2.left * 200 };
@@ -129,16 +228,26 @@ namespace Tide
                 m.p = table.pins[0] - new Vector2(0,8.9f);
                 m.v = new Vector2(0,speed);
                 table.ResolvePins(m, ref meta);
-                Expect(-m.v.y,speed == 20f ? 27.5f : 78f);
+                Expect(-m.v.y,(speed == 20f ? 27.5f : 78f) * .8f * .65f);
+                if (Mathf.Abs(m.v.x) < -m.v.y) throw new Exception("Pin bounced straight up");
             }
+            m.p = table.pins[0] + new Vector2(8.9f,0);
+            m.v = Vector2.left * 200;
+            table.ResolvePins(m, ref meta);
+            Expect(m.v.x,62.4f);
+            m.p = table.pins[10] - new Vector2(0,8.9f);
+            m.v = new Vector2(0,200);
+            table.ResolvePins(m, ref meta);
+            Expect(-m.v.y,78);
             m.p = Slots[0].tip - new Vector2(0,6f);
             m.v = new Vector2(0,150f);
             table.ResolveCapsules(m, ref meta);
-            Expect(-m.v.y,100f);
+            Expect(-m.v.y,52f);
+            if (Mathf.Abs(m.v.x) < -m.v.y) throw new Exception("Divider bounced straight up");
             m.p = Slots[0].tip + new Vector2(6f,25f);
             m.v = Vector2.left * 200f;
             table.ResolveCapsules(m, ref meta);
-            Expect(m.v.x,72f);
+            Expect(m.v.x,57.6f);
             m.p = new Vector2(74,80);
             m.v = Vector2.right * 100;
             var other = new Marble { radius = 4, p = new Vector2(81,80), v = Vector2.left * 100 };
@@ -150,6 +259,8 @@ namespace Tide
 
         private static void CheckSkillDelay()
         {
+            var expected = new[] { Skill.Storm, Skill.Gun, Skill.Storm, Skill.Orb, Skill.Snipe, Skill.Shield };
+            if (belt.Length != expected.Length) throw new Exception("Expected six skill tiles");
             const float dt = 1f/120;
             int[] Run(bool eliminate)
             {
@@ -168,7 +279,7 @@ namespace Tide
                         return;
                     }
                     int slot = (int)amount - 1024;
-                    if (slot < 0 || slot >= belt.Length || team != slot%4 || skill != belt[slot] ||
+                    if (slot < 0 || slot >= belt.Length || team != slot%4 || skill != expected[slot] ||
                         cast[slot] != 0 || step < 120 || step > 240 || (eliminate && team == 0))
                         throw new Exception("Wrong delay, duplicate payment or changed belt result");
                     cast[slot] = step;
@@ -186,6 +297,9 @@ namespace Tide
                 if (lands != belt.Length || table.Flights.Count != lands || table._queue.Count != lands)
                     throw new Exception("Belt effects or replacement marbles delayed until casting");
                 if (eliminate) table.Kill(0);
+                // Only time the six original landings. A replacement can now
+                // reach the belt while these skills are still in flight.
+                table._launchTimer = 5f;
                 table.Step(0);
                 if (table.Progress(table.Flights[0]) != 0) throw new Exception("Transfer advanced during pause");
                 for (step = 1; step <= 241; ++step) table.Step(dt);
@@ -203,6 +317,67 @@ namespace Tide
             for (int slot = 0; slot < a.Length; ++slot)
                 if (a[slot] != b[slot]) throw new Exception("Replay changed skill timing");
             Debug.Log($"TideChecks: six simultaneous skills after {string.Join("/",a)} table steps at 60 steps/s. Replays, cancellation, gravity and rebounds OK");
+        }
+
+        private static void CheckReviveMarbles()
+        {
+            const float dt = 1f / 120;
+            var opening = new PinTable(19);
+            if (opening.SuspendForRevive(0) != 3 * BaseValue || opening.SuspendForRevive(1) != 3 * BaseValue ||
+                opening._initialPending != 6 || opening._queue.Count != 6)
+                throw new Exception("Simultaneous revives lost the opening queue");
+            opening.Kill(1); // A time-limit decision can cancel a pending revive.
+            opening.ResumeAfterRevive(1);
+            opening.ResumeAfterRevive(0);
+            if (opening._initialPending != 6 || opening._queue.Count != 9 ||
+                opening._queue.Exists(q => q.team == 1) || opening._queue[6].team != 0)
+                throw new Exception("Revive changed another team's launch order or revived a permanent loss");
+
+            var table = new PinTable(73) { _initialPending = 0 };
+            table._queue.Clear();
+            int payouts = 0;
+            table.Redeem = (team, skill, value, point, death) =>
+            {
+                if (!death || team != 0 || skill != Skill.Orb || value != 4 * BaseValue || ++payouts != 1)
+                    throw new Exception("Revive leaked old marble values or repeated a skill");
+            };
+            void Place(int team, double value, Vector2 position)
+            {
+                table.SpawnMarble(team, value);
+                var ball = table.balls[table.balls.Count - 1];
+                ball.p = position;
+                ball.v = Vector2.zero;
+            }
+            const double large = 1L << 36;
+            Place(0, large, new Vector2(55, 60));
+            Place(0, 128, Slots[0].mouth);
+            Place(0, 4096, new Vector2(48, BottomFloor));
+            Place(1, 64, Slots[5].mouth);
+            table.Step(dt);
+            table.EnqueueLaunch(0, 256);
+            if (table.Flights.Count != 1 || table.pipes.Count != 2 || table._queue.Count != 2)
+                throw new Exception("Missing pipe, flight or queue in revive fixture");
+            // The 4096 has landed. Count its replacement 16, not the skill in flight.
+            if (table.SuspendForRevive(0) != large + 128 * 8 + BaseValue + 256 ||
+                table.balls.Count != 0 || table._queue.Count != 0 || table.Flights.Count != 0 ||
+                table.pipes.Count != 1 || table.pipes[0].team != 1 || payouts != 0)
+                throw new Exception("Wrong growth total or collateral loss during revive");
+            table.Bonus(0);
+            for (int i = 0; i < 120; ++i) table.Step(dt);
+            if (table.balls.Count != 1 || table.balls[0].team != 1 || table.balls[0].value != 64 * 8)
+                throw new Exception("Suspension blocked a live team or allowed a premature launch");
+            table.ResumeAfterRevive(0);
+            table.ResumeAfterRevive(0);
+            if (table._queue.Count != 4 || table._queue.Exists(q => q.team != 0 || q.value != BaseValue))
+                throw new Exception("Revive did not queue exactly one fresh 16 per marble");
+            table.Step(dt);
+            if (!table.balls.Exists(m => m.team == 0 && m.value == BaseValue && m.p.y < 65) ||
+                table.SuspendForRevive(0) != 0)
+                throw new Exception("Missing launcher restart or repeated revive");
+            table.Kill(0);
+            table.ResumeAfterRevive(0);
+            if (payouts != 1 || table._queue.Count != 0 || table.balls.Exists(m => m.team == 0))
+                throw new Exception("Second kill did not permanently remove the revived team");
         }
 
         private static void CheckCrowdedTable(float time, double value)

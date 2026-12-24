@@ -310,11 +310,12 @@ namespace Tide
                     Word(new Rect(222,357,408,21),"点击阵营出战     /     ← →  选择      Enter  确认",9.6f,Gold);
                     break;
                 case Page.Guide:
-                    GuideLine(128,"01   狙击","开场齐射炸出 144 枚碎片，只占地不伤盾。\n飞过一条对角线后开始衰减，两条时伤害减半，三条消散。");
-                    GuideLine(169,"02   弹珠","倍率越高，槽口越窄。直径超过四倍槽净宽时加速下坠。\n落到传送带后，炮台会在 2 至 4 秒内发动对应技能。");
-                    GuideLine(210,"03   机枪","近防时转速为平时的 20 倍，伤害和耗弹为 3 倍。\n优先攻击大球，范围为护盾半径的 2.5 倍，其余 2 倍。");
-                    GuideLine(251,"04   升级","全图占满后，每秒生成 50 个光点。竖条显示充能百分比。\n核心每吸收 6000 个升一级，左侧增加一颗同色弹珠。");
-                    GuideLine(292,"05   操作","战场内移动鼠标瞄准，左键锁定敌方，右键解锁。\n移出战场可自动射击。按 1 至 4 调速，Esc 暂停。");
+                    GuideLine(124,"01   狙击","开场齐射炸出 144 枚碎片，只占地不伤盾。\n飞过一条对角线后开始衰减，两条时伤害减半，三条消散。");
+                    GuideLine(158,"02   弹珠","倍率越高，槽口越窄。直径超过四倍槽净宽时加速下坠。\n落到传送带后，炮台会在 2 至 4 秒内发动对应技能。");
+                    GuideLine(192,"03   机枪","近防时转速为平时的 20 倍，伤害和耗弹为 3 倍。\n优先攻击大球，范围为护盾半径的 2.5 倍，其余 2 倍。");
+                    GuideLine(226,"04   升级","全图占满后，每秒生成 50 个光点。竖条显示充能百分比。\n核心每吸收 6000 个升一级，左侧增加一颗同色弹珠。");
+                    GuideLine(260,"05   复活","每方首次阵亡 2 秒后复活，弹药保留，弹珠重发。\n护盾为重置前球值总和的一半，再次阵亡即淘汰。");
+                    GuideLine(294,"06   操作","战场内移动鼠标瞄准，左键锁定敌方，右键解锁。\n移出战场可自动射击。按 1 至 4 调速，Esc 暂停。");
                     RailButton(Row(0),"返回",true);
                     break;
                 case Page.Settings:
@@ -396,7 +397,8 @@ namespace Tide
             }
             if (!home.alive || (!home.defenseAim.HasValue && (PageAge < 5 || _focusTarget >= 0)))
             {
-                string caption = !home.alive ? Sides[_player]+"已淘汰   ·   继续观战" :
+                string caption = home.Reviving ? Sides[_player]+"复活中   ·   弹药保留" :
+                    !home.alive ? Sides[_player]+"已淘汰   ·   继续观战" :
                     _focusTarget>=0 ? "已锁定"+Sides[_focusTarget]+"   ·   右键解除" :
                     Sides[_player]+"   ·   移动瞄准   /   左键锁定炮台";
                 var band = new Rect(ArenaView.OriginX + ArenaView.Size/2 - 90,8,180,20);

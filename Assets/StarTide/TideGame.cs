@@ -343,6 +343,8 @@ namespace Tide
             _table.Impact = OnTableImpact;
             _battle.Bonus = _table.Bonus;
             _battle.Killed = OnBattleKilled;
+            _battle.SuspendForRevive = _table.SuspendForRevive;
+            _battle.ResumeAfterRevive = _table.ResumeAfterRevive;
 
             if (seekSeconds > 0f)
             {
@@ -368,6 +370,8 @@ namespace Tide
                 _sound?.Reset();
                 _battle.Bonus = null;
                 _battle.Killed = null;
+                _battle.SuspendForRevive = null;
+                _battle.ResumeAfterRevive = null;
                 _battle.effects = null;
                 _battle = null;
             }

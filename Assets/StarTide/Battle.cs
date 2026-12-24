@@ -10,9 +10,15 @@ namespace Tide
         public Vector2 p, dir;
         internal Vector2? defenseAim;
         internal int defenseCell = -1;
-        public double shield = Balance.StartingShield, ammo = 500000, hp = 20e6;
+        internal const double StartingHp = 20e6;
+        internal const float ReviveSeconds = 2f;
+        public double shield = Balance.StartingShield, ammo = 500000, hp = StartingHp;
         public bool alive = true;
         public float deathTime;
+        internal bool reviveUsed;
+        internal double reviveDelay, reviveShield;
+        public bool Reviving => reviveDelay > 0;
+        public float ReviveRemaining => (float)(reviveDelay / TideGame.BasePace);
         public double[] totals = new double[5];
         public int breaks, bonus;
         public int lights;
@@ -119,6 +125,8 @@ namespace Tide
         internal Vector2? aimPoint;
         public float winnerAt { get; private set; }
         public Action<int> Killed, Bonus;
+        public Func<int, double> SuspendForRevive;
+        public Action<int> ResumeAfterRevive;
         internal BattleEffects effects;
 
         readonly System.Random _rng, _gunSpread;
@@ -157,7 +165,7 @@ namespace Tide
             var b = bases[team];
             if (deathrattle)
             {
-                if (b.alive || skill != Skill.Orb || b.deathTime != time) return;
+                if (b.alive || b.Reviving || skill != Skill.Orb || b.deathTime != time) return;
             }
             else if (!b.alive || winner != -1) return;
 
@@ -247,8 +255,7 @@ namespace Tide
                 double weak = Mathf.Clamp(1f + 0.65f * (0.25f - b.share), 0.80f, 1.35f);
                 if (b.shield > 0.0) { b.shield -= (b.shield * fracDecay + flatDecay) * weak * dt; if (b.shield <= 0.0) BreakShield(b); }
                 // Preserve the starting footprint when changing the initial HP.
-                float target = (30f + 21f * Mathf.Sqrt((float)(b.shield / Math.Max(1, tuning.shield)))) / 480f;
-                b.rimRadius = Mathf.Lerp(b.rimRadius, Mathf.Min(target, MaxRimRadius), 1f - Mathf.Exp(-10f * dt));
+                b.rimRadius = Mathf.Lerp(b.rimRadius, ShieldRadius(b.shield), 1f - Mathf.Exp(-10f * dt));
                 if (!_openingAim) AimTurret(b, dt);
             }
             // All four barrels read the same pre-fire state.
@@ -270,7 +277,7 @@ namespace Tide
             StepProjectiles(dt);
             UpdateShares();
             StepFlashes(dt);
-            ResolveOutcome();
+            ResolveOutcome(dt);
             if (winner == -1 && MapFull) StepLights(dt);
             // The volley can reclaim the last cell or destroy a pellet. Show the
             // target that still exists on this frame without turning twice.
@@ -320,22 +327,56 @@ namespace Tide
             b.breaks++;
         }
 
-        void ResolveOutcome()
+        float ShieldRadius(double shield) =>
+            Mathf.Min((30f + 21f * Mathf.Sqrt((float)(shield / Math.Max(1, tuning.shield)))) / 480f, MaxRimRadius);
+
+        void Revive(BaseState b)
         {
-            int alive = 0, lastAlive = -1;
+            b.reviveDelay = 0;
+            b.alive = true;
+            b.deathTime = 0;
+            b.hp = BaseState.StartingHp;
+            b.shield = b.reviveShield;
+            b.reviveShield = 0;
+            b.rimRadius = ShieldRadius(b.shield);
+            ResumeAfterRevive?.Invoke(b.team);
+            AddFlash(b.team, b.p, .18f, .5f);
+            effects?.Cast(tick, b, Skill.Shield, 1f);
+        }
+
+        void ResolveOutcome(float dt)
+        {
+            int alive = 0, pending = 0, lastAlive = -1;
             for (int t = 0; t < 4; t++)
             {
                 var b = bases[t];
+                // Finish the current volley before bringing a base back. It
+                // keeps all its ammo and the full new shield on the return tick.
+                if (b.Reviving)
+                {
+                    b.reviveDelay -= dt;
+                    if (b.Reviving) { pending++; continue; }
+                    Revive(b);
+                }
                 if (!b.alive) continue;
                 if (b.hp <= 0.0)
                 {
                     b.alive = false; b.deathTime = time;
+                    b.hp = b.shield = 0;
                     effects?.Impact(BattleEffects.Kind.Nova, tick, t, b.p, b.dir);
                     AddFlash(t, b.p, 0.18f, 0.55f);
-                    Killed?.Invoke(t);
+                    if (!b.reviveUsed && time < tuning.limit)
+                    {
+                        b.reviveUsed = true;
+                        b.reviveDelay = BaseState.ReviveSeconds * TideGame.BasePace;
+                        b.reviveShield = (SuspendForRevive?.Invoke(t) ?? 0d) * .5;
+                        pending++;
+                    }
+                    else Killed?.Invoke(t);
                 }
                 else { alive++; lastAlive = t; }
             }
+            if (pending > 0 && time < tuning.limit) return;
             if (alive == 1) SetWinner(lastAlive);
             else if (alive == 0 || time >= tuning.limit)
             {
@@ -343,13 +384,13 @@ namespace Tide
                 for (int t = 0; t < 4; t++)
                 {
                     var b = bases[t];
+                    if (pending > 0 && !(alive > 0 ? b.alive : b.Reviving)) continue;
                     double sumTot = b.totals[0] + b.totals[1] + b.totals[2] + b.totals[3] + b.totals[4];
                     double sc = (b.alive ? 1e12 : 0.0) + b.hp * 2.0 + b.shield + b.share * 2e7 + b.breaks * 1e6 + b.bonus * 5e5 + sumTot * 0.01;
                     if (sc > bestSc) { bestSc = sc; best = t; }
                 }
                 SetWinner(best);
             }
-            for (int t = 0; t < 4; t++) if (bases[t].hp < 0.0) bases[t].hp = 0.0;
         }
 
         void SetWinner(int w)
@@ -359,6 +400,12 @@ namespace Tide
             // The time-limit tiebreak must leave the same single-survivor state as a knockout.
             foreach (var b in bases)
             {
+                // A hard time limit can end a countdown early.
+                if (b.Reviving)
+                {
+                    b.reviveDelay = b.reviveShield = 0;
+                    if (b.team != w) { b.deathTime = time; Killed?.Invoke(b.team); }
+                }
                 if (b.team == w) { b.alive = true; b.deathTime = 0; continue; }
                 if (!b.alive) continue;
                 b.alive = false; b.deathTime = time; b.hp = b.shield = 0;

@@ -200,7 +200,8 @@ namespace Tide
                 if (!b.alive)
                 {
                     DrawDeathFx(b, i, cx, cy, t - b.deathTime, gm);
-                    DrawCentered(_disc,cx,cy,8,8,new Color(.28f,.34f,.4f,.54f));
+                    if (!b.Reviving)
+                        DrawCentered(_disc,cx,cy,8,8,new Color(.28f,.34f,.4f,.54f));
                     continue;
                 }
 
@@ -329,10 +330,34 @@ namespace Tide
                 float r = s.radius*Size;
                 float d = r*2f/.72f;
                 DrawCentered(_disc,x,y,r*2,r*2,new Color(.007f,.013f,.026f,.985f));
+                float birth = s.age / BattleParticles.OrbBirthTime;
+                float tilt = (-.42f+.1f*Mathf.Sin(s.age))*Mathf.Rad2Deg;
+                if (birth < 1)
+                {
+                    // The real silhouette is visible immediately. Inside it a
+                    // dark core opens, pressing a bright shell out to the rim.
+                    float strength = Effects.Intensity * (1 - birth);
+                    float core = r * Mathf.SmoothStep(.16f, 1f, birth * 3);
+                    float flare = Effects.Intensity * BattleParticles.OrbFlash(birth);
+                    DrawCentered(_orbRim,x,y,d,d,WithA(TeamHot[s.team],strength));
+                    DrawCentered(_disc,x,y,r*2,r*2,WithA(TeamCol[s.team],strength*.83f));
+                    DrawCentered(_disc,x,y,core*2,core*2,new Color(.01f,.016f,.045f,.95f));
+                    DrawCentered(_shockTex,x,y,core*2.5f,core*2.5f,WithA(TeamHot[s.team],strength));
+                    // Flare at the two ends of the accretion disk, clear of the value.
+                    GUI.matrix = Rotated(viewport,tilt,x,y);
+                    for (int side = -1; side <= 1; side += 2)
+                    {
+                        float tip = x + side*r;
+                        DrawCentered(_glowTex,tip,y,r*1.9f,r*1.1f,WithA(TeamRim[s.team],flare));
+                        DrawCentered(_glowTex,tip,y,r*2.8f,r*.22f,WithA(Color.white,flare));
+                        DrawCentered(_dotTex,tip,y,r*.13f,r*.83f,WithA(Color.white,flare));
+                    }
+                    GUI.matrix = viewport;
+                }
                 DrawCentered(_orbRim,x,y,d,d,TeamCol[s.team]);
                 GUI.matrix = Rotated(viewport,s.age*43,x,y);
                 DrawCentered(_orbSpecks,x,y,d,d,WithA(TeamRim[s.team],.65f));
-                GUI.matrix = Rotated(viewport,(-.42f+.1f*Mathf.Sin(s.age))*Mathf.Rad2Deg,x,y);
+                GUI.matrix = Rotated(viewport,tilt,x,y);
                 DrawCentered(_lens,x,y,r*3.5f,r*1.86f,WithA(TeamHot[s.team],.92f));
                 GUI.matrix = viewport;
                 DrawCentered(_shockTex,x,y,r*2.5f,r*2.5f,WithA(TeamRim[s.team],.61f));

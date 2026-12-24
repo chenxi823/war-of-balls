@@ -74,10 +74,10 @@ namespace Tide
         {
             if (battle == null) return Cue.Menu;
             if (battle.winner >= 0) return Cue.Results;
-            int alive = 0;
+            int remaining = 0;
             foreach (var home in battle.bases)
-                if (home.alive) ++alive;
-            return alive switch { 4 => Cue.Four, 3 => Cue.Three, 2 => Cue.Two, _ => Cue.Results };
+                if (home.alive || home.Reviving) ++remaining;
+            return remaining switch { 4 => Cue.Four, 3 => Cue.Three, _ => Cue.Two };
         }
 
         // Called after the entire frame of simulation, including seeks and

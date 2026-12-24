@@ -182,7 +182,8 @@ namespace Tide
             // Exercise a normal sniper and pooled projectiles after the opening.
             g.StartSession(17,6);
             var b = g._battle;
-            foreach (var home in b.bases) home.ammo = 0;
+            // This probe exercises permanent eliminations and the finale.
+            foreach (var home in b.bases) { home.ammo = 0; home.reviveUsed = true; }
             b.commander = 0;
             b.aimPoint = b.bases[1].p;
             b.bases[1].shield = 10000;
@@ -257,6 +258,7 @@ namespace Tide
                 if (g._battle.winner < 0)
                 {
                     var home = Array.Find(g._battle.bases, b => b.alive);
+                    home.reviveUsed = true;
                     home.shield = home.hp = 0;
                 }
             }
@@ -265,6 +267,7 @@ namespace Tide
             yield return new WaitForSecondsRealtime(2.7f);
             if (music.Title != "星噬") PlayCheck.Fail("Menu music did not resume");
             g.StartSession(18,0);
+            g._battle.bases[0].reviveUsed = g._battle.bases[1].reviveUsed = true;
             g._battle.bases[0].hp = 0;
             yield return new WaitForSecondsRealtime(.35f);
             g._battle.bases[1].hp = 0;
