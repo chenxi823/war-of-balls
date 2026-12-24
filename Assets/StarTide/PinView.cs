@@ -31,14 +31,6 @@ namespace Tide
         private static readonly Rect LauncherRect = new Rect(172f, 12f, 28f, 36f);
         private static readonly Rect BoardRect = new Rect(0f, 0f, BoardW, BoardH);
 
-        private static readonly Vector2[] Turrets =
-        {
-            new Vector2(435f, 62f),
-            new Vector2(789f, 62f),
-            new Vector2(435f, 418f),
-            new Vector2(789f, 418f)
-        };
-
         // Ruby, Emerald, Sapphire, Gold
         private static readonly Color[] TeamMain =
         {
@@ -319,7 +311,7 @@ namespace Tide
             }
 
             // Curved color energy arc lasting exactly 0.32s to corresponding arena turret.
-            Vector2 target = Turrets[t];
+            Vector2 target = ArenaView.ToCanvas(Battle.Corners[t]);
             float mx = (origin.x + target.x) * 0.5f;
             float my = (origin.y + target.y) * 0.5f;
             float bowX = ((t & 1) == 0 ? -42f : 28f) + RandRange(-22f, 22f);
@@ -671,7 +663,7 @@ namespace Tide
                 if (m == null) continue;
                 _measure.text = FormatCompact(m.value);
                 Vector2 size = _labelStyle.CalcSize(_measure);
-                float scale = Mathf.Min(.58f, 1.74f * m.radius / Mathf.Max(1f, size.x));
+                float scale = Mathf.Min(.58f, 1.84f * m.radius / Mathf.Max(1f, size.x));
                 GUI.matrix = baseM * Matrix4x4.TRS(m.p, Quaternion.identity, new Vector3(scale, scale, 1f));
                 GUI.color = Color.white;
                 GUI.Label(new Rect(-.5f * size, size), _measure, _labelStyle);

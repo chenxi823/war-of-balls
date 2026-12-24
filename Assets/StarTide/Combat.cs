@@ -228,7 +228,7 @@ namespace Tide
                         if (s.skill == Skill.Gun)
                         {
                             s.energy *= PelletRetention;
-                            if (s.energy < CellHp) s.energy = 0;
+                            if (s.energy < GunCellHp) s.energy = 0;
                         }
                     }
                     if (s.skill == Skill.Orb) s.radius = OrbRadius(s.energy);

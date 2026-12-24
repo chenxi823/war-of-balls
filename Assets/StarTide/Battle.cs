@@ -15,6 +15,8 @@ namespace Tide
         public float deathTime;
         public double[] totals = new double[5];
         public int breaks, bonus;
+        public int lights;
+        internal float lastLevelTime = -100f, lastLightTime = -100f;
         public float share;
 
         // Both the visual rim and radial emitters use the same position.
@@ -77,7 +79,6 @@ namespace Tide
         internal const double StartingShield = 125e6;
         public double shield = StartingShield, ammo = 500000;
         public float overtime = 1190, limit = 1480;
-        public float bonusPeriod = 205;
         public static Balance Load()
         {
             var settings = Resources.Load<TextAsset>("Balance");
@@ -92,12 +93,12 @@ namespace Tide
     {
         const int MaxFlashes = 64;
         internal const float ChargeTime = 1.2f;
-        // 18 individually simulated rounds per real second at default speed.
-        internal const float GunRate = 36f, GunRadius = .00175f;
+        // 36 rounds per real second at 1x. Ammunition affects power, not cadence.
+        internal const float GunRate = 72f, GunRadius = .00175f;
         internal const float SnipeSpeed = .975f;
         const float PostWinFireTime = 10f;
         readonly Balance tuning;
-        static readonly Vector2[] Corners = { new Vector2(0.13f, 0.13f), new Vector2(0.87f, 0.13f), new Vector2(0.13f, 0.87f), new Vector2(0.87f, 0.87f) };
+        internal static readonly Vector2[] Corners = { new Vector2(0.13f, 0.13f), new Vector2(0.87f, 0.13f), new Vector2(0.13f, 0.87f), new Vector2(0.87f, 0.87f) };
         // Screen-space y points down. Array order is TL, TR, BL, BR.
         static readonly float[] StartDegrees = { -60, 30, 210, 120 };
         static readonly float[] DegreesPerSecond = { 36, -36, -36, 36 };
@@ -119,7 +120,7 @@ namespace Tide
         readonly Stack<Wave> _wavePool = new Stack<Wave>(16);
         readonly Stack<Flash> _flashPool = new Stack<Flash>(24);
         readonly float[] _gunCd = new float[4];
-        float _nextBonus, _postWin = PostWinFireTime;
+        float _postWin = PostWinFireTime;
 
         public Battle(int seed) : this(seed, Balance.Load()) { }
 
@@ -128,19 +129,20 @@ namespace Tide
             _area[0] = cells.Length;
             _rng = new System.Random(seed);
             _gunSpread = new System.Random(seed ^ 0x37d73);
+            _lightRandom = new System.Random(seed ^ 0x521a9);
             tuning = balance;
             for (int t = 0; t < 4; t++)
             {
                 float a = StartDegrees[t] * Mathf.Deg2Rad;
                 bases[t] = new BaseState { team = t, p = Corners[t], dir = new Vector2(Mathf.Cos(a), Mathf.Sin(a)), shield=tuning.shield, ammo=tuning.ammo };
-                // Preserve the seeded sequence used by bonuses and orb targeting.
+                // Preserve the seeded sequence used by orb targeting.
                 _rng.NextDouble();
                 _rng.NextDouble();
                 _gunCd[t] = 0.05f * t + 0.08f;
                 SeedTerritory(bases[t]);
             }
             UpdateShares();
-            _nextBonus = tuning.bonusPeriod + Randf() * 60f;
+            _rng.NextDouble(); // Former bonus timer, before the first orb roll.
         }
 
         public void Redeem(int team, Skill skill, double amount, Vector2 hit, bool deathrattle)
@@ -251,7 +253,14 @@ namespace Tide
                 var b = bases[t];
                 if (b.alive && b.ammo > 0 && (winner == -1 || _postWin > 0f))
                 {
-                    if ((_gunCd[t] -= dt) <= 0f) { _gunCd[t] += 1f / GunRate; FireGun(t, b); }
+                    // At 1x there are only 30 battle steps per second. Carry the
+                    // fractional cooldown and emit every round due this step.
+                    _gunCd[t] -= dt;
+                    while (_gunCd[t] <= 0f)
+                    {
+                        _gunCd[t] += 1f / GunRate;
+                        FireGun(t, b);
+                    }
                 }
             }
             StepProjectiles(dt);
@@ -260,7 +269,7 @@ namespace Tide
             if (winner == -1)
             {
                 ResolveOutcome();
-                if (winner == -1 && time >= _nextBonus) { TriggerBonus(); _nextBonus = time + Mathf.Max(1, tuning.bonusPeriod - 25f) + Randf() * 120f; }
+                if (winner == -1 && MapFull) StepLights(dt);
             }
             // The volley can reclaim the last cell or destroy a pellet. Show the
             // target that still exists on this frame without turning twice.
@@ -270,7 +279,7 @@ namespace Tide
         void FireGun(int team, BaseState b)
         {
             // Three percent per second, split equally over the firing cadence.
-            double energy = b.ammo * (.03 / GunRate);
+            double energy = b.ammo * .03 / GunRate;
             b.ammo -= energy;
             bool defending = b.defenseAim.HasValue;
             float spread = ((float)_gunSpread.NextDouble() - .5f) * .115f;
@@ -342,6 +351,7 @@ namespace Tide
         void SetWinner(int w)
         {
             winner = w; winnerAt = time; _postWin = PostWinFireTime;
+            lightPoints.Clear();
             // The time-limit tiebreak must leave the same single-survivor state as a knockout.
             foreach (var b in bases)
             {
@@ -353,23 +363,6 @@ namespace Tide
             if (bases[w].hp < 1.0) bases[w].hp = 1.0;
             SpawnWave(w, bases[w].p, 0.04f, 1.45f, 2.8f, 0.0);
             AddFlash(w, bases[w].p, 0.22f, 0.65f);
-        }
-
-        void TriggerBonus()
-        {
-            float sum = 0f;
-            for (int t = 0; t < 4; t++) if (bases[t].alive) sum += 0.04f + bases[t].share;
-            if (sum <= 0f) return;
-            float r = Randf() * sum, acc = 0f; int chosen = -1;
-            for (int t = 0; t < 4; t++)
-            {
-                if (!bases[t].alive) continue;
-                chosen = t;
-                if (r <= (acc += 0.04f + bases[t].share)) break;
-            }
-            bases[chosen].bonus++; bases[chosen].ammo += 35000.0;
-            AddFlash(chosen, bases[chosen].p, 0.10f, 0.35f);
-            Bonus?.Invoke(chosen);
         }
 
         void SpawnShot(int team, Skill skill, Vector2 p, Vector2 dir, float radius, float speed, float maxAge, double energy)

@@ -13,6 +13,8 @@ namespace Tide
         [UnityEditor.MenuItem("StarTide/Combat Check")]
         public static void Run()
         {
+            CheckGunFront();
+            CheckGunSweep();
             CheckTerritory();
             CheckOrbs();
             CheckInterception();
@@ -46,10 +48,108 @@ namespace Tide
             return shot;
         }
 
+        static void CheckGunFront()
+        {
+            // The starting round pays for part of the half disk. Stronger rounds
+            // can fill it, but cannot penetrate farther.
+            void CheckRound(double ammo, int expectedArea)
+            {
+                var game = new Battle(19) { commander = 0, aimPoint = new Vector2(.9f, .13f) };
+                foreach (var b in game.bases) b.ammo = 0;
+                game.bases[0].ammo = ammo;
+                for (int y = 0; y < N; ++y)
+                {
+                    Array.Fill(game.cells, 1u, y*N, 500);
+                    Array.Fill(game.cells, 2u, y*N + 500, 500);
+                }
+                while (game.tick < 10 && game.shots.Count == 0) game.Step(Dt);
+                Require(game.shots.Count == 1, "Expected one test round");
+                Equal(game.shots[0].energy, ammo * .03 / Battle.GunRate, "Gun energy");
+                game.bases[0].ammo = 0;
+                for (int i = 0; i < 90 && game.shots.Count > 0; ++i) game.Step(Dt);
+                int depth = 0, width = 0, area = 0;
+                for (int y = 0; y < N; ++y)
+                {
+                    if ((game.cells[y*N + 500] & 7) == 1) ++width;
+                    for (int x = 500; x < N; ++x)
+                    {
+                        if ((game.cells[y*N+x] & 7) != 1) continue;
+                        depth = Math.Max(depth, x - 499);
+                        ++area;
+                    }
+                }
+                Require(game.shots.Count == 0 && area == expectedArea && width >= depth &&
+                    depth <= Battle.GunCaptureRadius + 1 && width <= Battle.GunCaptureRadius * 2 + 1,
+                    $"Gun front at {ammo} ammo: {area} cells, {width} wide by {depth} deep");
+            }
+            CheckRound(1200, 0);
+            CheckRound(2400, 1);
+            CheckRound(9600, 4);
+            CheckRound(50000, 20);
+            CheckRound(500000, 208);
+            CheckRound(2470000, 415);
+            CheckRound(1e11, 415);
+
+            // Even a single foreign tile must consume the round. A later shot
+            // can cross the reclaimed tile and advance the next boundary.
+            var match = new Battle(19);
+            foreach (var b in match.bases) b.ammo = 0;
+            Array.Fill(match.cells, 1u);
+            int first = 500*N + 500, next = first + 24;
+            match.cells[first] = 2;
+            match.cells[next] = 0;
+            Vector2 start = Center - .006f * Vector2.right;
+            void Shoot()
+            {
+                Fire(match, 0, Skill.Gun, 1e12, start, Vector2.right);
+                for (int i = 0; i < 4 && match.shots.Count > 0; ++i) match.Step(Dt);
+                Require(match.shots.Count == 0, "Gun survived the first foreign tile");
+            }
+            Shoot();
+            Require((match.cells[first] & 7) == 1 && match.cells[next] == 0, "Shot pierced thin front");
+            Shoot();
+            Require((match.cells[next] & 7) == 1, "Follow-up shot failed to advance");
+
+            // The front moved behind an already airborne bullet.
+            Array.Fill(match.cells, 2u);
+            Shoot();
+            Require(!Array.Exists(match.cells, c => (c & 7) == 1), "Stranded gun planted an island");
+        }
+
+        static void CheckGunSweep()
+        {
+            // Two seconds at 1x, from the first round. The aimed stretch must
+            // form one continuous front once all rounds have landed.
+            var match = new Battle(19) { commander = 2 };
+            foreach (var b in match.bases) b.ammo = 0;
+            for (int y = 0; y < N; ++y)
+            {
+                Array.Fill(match.cells, 3u, y*N, 500);
+                Array.Fill(match.cells, 4u, y*N + 500, 500);
+            }
+            var home = match.bases[2];
+            home.ammo = 500000;
+            match.aimPoint = new Vector2(.5f, .69f);
+            while (match.tick < 20 && match.shots.Count == 0) match.Step(Dt);
+            int frames = Mathf.RoundToInt(2 * TideGame.BasePace / Dt);
+            for (int i = 1; i < frames; ++i)
+            {
+                match.aimPoint = new Vector2(.5f, .69f + .24f * i / (frames - 1));
+                match.Step(Dt);
+            }
+            Equal(home.ammo, 500000 * Math.Pow(1 - .03 / Battle.GunRate, 72), "Gun sweep ammo");
+            home.ammo = 0;
+            for (int i = 0; i < 120 && match.shots.Count > 0; ++i) match.Step(Dt);
+            Require(match.shots.Count == 0, "A shot pierced the front");
+            for (int y = 690; y <= 930; ++y)
+                Require((match.cells[y*N + 500] & 7) == 3, $"Hole in swept front at row {y}");
+        }
+
         static void CheckTerritory()
         {
             var match = new Battle(10);
-            Require(match.cells.Length == 1000000 && Battle.CellHp > 0, "Invalid board size or cell cost");
+            Require(match.cells.Length == 1000000 && Battle.CellHp == 8 && Battle.GunCellHp == 1,
+                "Invalid board size or cell cost");
             int Count(int team)
             {
                 int total = 0;
@@ -59,14 +159,14 @@ namespace Tide
                 return total;
             }
 
-            // Shoot the same twelve-cell path three times before auto-fire begins.
+            // A storm pellet still sweeps the entire path, paying per tile.
             double budget = 200 * Battle.CellHp;
             double Spend(int team, double hp)
             {
                 match.shots.Clear();
-                Shot gun = Fire(match, team, Skill.Gun, hp, Center, Vector2.right);
+                Shot pellet = Fire(match, team, Skill.Storm, hp, Center, Vector2.right);
                 match.Step(Dt);
-                return hp - gun.energy;
+                return hp - pellet.energy;
             }
             double cost = Spend(2, budget);
             int taken = Count(2);
@@ -79,11 +179,14 @@ namespace Tide
             Require((match.cells[500 * N + 506] >> 10) == match.tick, "Stale passage timestamp");
             Spend(2, 6 * Battle.CellHp);
             Require(Count(2) == 6 && (match.cells[500 * N + 511] & 7) == 4 && match.shots.Count == 0,
-                "Depleted gun must stop at its capture budget");
+                "Depleted pellet must stop at its capture budget");
 
             match = new Battle(11);
-            Shot a = Fire(match, 0, Skill.Gun, budget, Center, Vector2.right);
-            Shot b = Fire(match, 1, Skill.Gun, budget, Center + .012f * Vector2.right, Vector2.left);
+            // Overlap the hitboxes along a border while each path stays on its own tiles.
+            Array.Fill(match.cells, 1u, 0, 500*N);
+            Array.Fill(match.cells, 2u, 500*N, 500*N);
+            Shot a = Fire(match, 0, Skill.Gun, budget, new Vector2(.5f,.4983f), Vector2.right);
+            Shot b = Fire(match, 1, Skill.Gun, budget, new Vector2(.512f,.5017f), Vector2.left);
             match.Step(Dt);
             Require(match.shots.Count == 2 && a.p.x > b.p.x && match.flashes.Count == 0,
                 "Ordinary bullets must pass through one another");
@@ -143,6 +246,15 @@ namespace Tide
             match.Step(Dt);
             Require(left.p.x > .01f && bottom.p.y < .99f && left.legAge > 0, "Reflected gun did not return");
 
+            match = new Battle(16);
+            Array.Fill(match.cells, 1u);
+            Shot weak = Fire(match, 0, Skill.Gun, 1.5, new Vector2(.005f,.5f), Vector2.left);
+            match.Step(Dt);
+            Equal(weak.energy, 1.2, "A bounced gun with one tile left must survive");
+            match.cells[500*N + 8] = 2;
+            match.Step(Dt);
+            Require((match.cells[500*N + 8] & 7) == 1 && match.shots.Count == 0, "Weak reflected capture");
+
             match = new Battle(17);
             match.Redeem(0, Skill.Storm, 33554432, Vector2.zero, false);
             Shot arc = match.waves[0].members[360];
@@ -170,6 +282,7 @@ namespace Tide
             match = new Battle(19);
             target = match.bases[1];
             target.shield = 0;
+            Array.Fill(match.cells, 1u); // Clear approach to the exposed core.
             Fire(match, 0, Skill.Gun, 10000, target.p - Vector2.right * .020f, Vector2.right);
             match.Step(Dt);
             Require(!target.alive, "A direct pellet hit must destroy the exposed core");
@@ -253,8 +366,10 @@ namespace Tide
             var match = new Battle(13);
             Shot orb = Fire(match, 0, Skill.Orb, 1000000, Center, Vector2.right);
             Vector2 incoming = Center + Vector2.right * (orb.radius + .01f);
+            Array.Fill(match.cells, 2u);
+            for (int y = 495; y <= 505; ++y) Array.Fill(match.cells, 1u, y*N + 475, 40);
             Shot foe = Fire(match, 1, Skill.Gun, 10000, incoming, Vector2.left);
-            Shot ally = Fire(match, 0, Skill.Gun, 10000, incoming, Vector2.left);
+            Shot ally = Fire(match, 0, Skill.Gun, 10000, Center, Vector2.left);
             match.Step(Dt);
             Require(!match.shots.Contains(foe) && match.shots.Contains(ally) && match.shots.Contains(orb),
                 "Orb should intercept only the enemy projectile");
@@ -304,10 +419,14 @@ namespace Tide
             Equal(home.shield, control.bases[0].shield, "Friendly fire damaged shield");
 
             match = new Battle(15);
+            control = new Battle(15);
+            Array.Fill(match.cells, 1u);
             victim = match.bases[1];
             Shot gun = Fire(match, 0, Skill.Gun, 10000, victim.p, Vector2.right);
             gun.p.x -= victim.MuzzleRadius + gun.radius + .006f;
+            control.Step(Dt);
             match.Step(Dt);
+            Equal(control.bases[1].shield - victim.shield, 10000, "Gun damage on an open approach");
             Require(!match.shots.Contains(gun) && match.flashes.Count == 0,
                 "Shield must absorb small projectiles without an impact effect");
         }

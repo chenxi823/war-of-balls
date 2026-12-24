@@ -2,6 +2,5 @@
   "shield": 125000000,
   "ammo": 500000,
   "overtime": 1190,
-  "limit": 1480,
-  "bonusPeriod": 205
+  "limit": 1480
 }

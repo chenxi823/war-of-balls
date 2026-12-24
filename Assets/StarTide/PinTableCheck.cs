@@ -94,7 +94,36 @@ namespace Tide
                 !Falls(middleTime, billion, 150) || Falls(GrowthDuration, billion, 150) ||
                 !Falls(GrowthDuration, billion, 420))
                 throw new Exception("Airflow failed time or momentum check");
+            CheckCrowdedTable(lateTime, 64 * billion);
             Debug.Log($"TideChecks: 1M diameters {early:F2}/{middle:F2}/{late:F2}. Airflow, plateau, all six slots and uncapped returns OK");
+        }
+
+        private static void CheckCrowdedTable(float time, double value)
+        {
+            float opening = Slots[3].left - Slots[2].right - 2 * DividerRadius;
+            if (opening < 4 * (2 * MaxRadius))
+                throw new Exception("Chute too narrow for four large marbles");
+
+            // Simulate two dozen heavy returns in a row. Each must reach the
+            // belt and be replaced, even if it enters a multiplier first.
+            const int count = 24;
+            var table = new PinTable(17) { _elapsed = time, _initialPending = 0 };
+            table._queue.Clear();
+            for (int i = 0; i < count; ++i) table.EnqueueLaunch(i % TeamCount, value);
+            int paid = 0;
+            table.Redeem = (team, skill, amount, point, death) =>
+            {
+                if (amount >= value && !death) ++paid;
+            };
+            int steps = 0;
+            while (paid < count && steps < 90 * 120 * TideGame.BasePace)
+            {
+                table.Step(1f / 120f);
+                ++steps;
+            }
+            if (paid != count || table.balls.Count + table.pipes.Count + table._queue.Count != count)
+                throw new Exception("Crowded table blocked or lost a marble");
+            Debug.Log($"TideChecks: {paid} large marbles reached the skill belt in {steps / (120 * TideGame.BasePace):F1}s");
         }
     }
 }

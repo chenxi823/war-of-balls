@@ -5,7 +5,7 @@
 #pragma kernel Jump
 #pragma kernel Render
 
-int _Size, _Tick, _Stride;
+int _Size, _Tick, _Stride, _Collecting;
 float4 _TrailSeconds;
 float4 _Guards[4], _Targets[4];
 StructuredBuffer<uint> _Cells;
@@ -332,7 +332,9 @@ void Render(uint3 id : SV_DispatchThreadID)
 
     float2 grid = abs(frac(pos/100+.5)-.5);
     float ruled = 1-smoothstep(0,.013,min(grid.x,grid.y));
-    col += ruled*(.038+.022*tint) + Stars(pos,tint,rim) + Glints(pos,tint);
+    col += ruled*(.038+.022*tint);
+    // Once the map fills, the simulated lights replace the decorative stars.
+    if (!_Collecting) col += Stars(pos,tint,rim) + Glints(pos,tint);
     col = GuardDetail(pos,owner,field,col);
     _Output[int2(p.x,_Size-1-p.y)] = float4(saturate(col),1);
 }

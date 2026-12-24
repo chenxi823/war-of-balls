@@ -9,6 +9,8 @@ namespace Tide
     public static class ProjectileCheck
     {
         const float Dt = 1f / 60f;
+        // Keep the coverage and trail fixtures at the same tile budget.
+        const double FullMapStormHp = 8388608 * Battle.CellHp;
 
         static void Require(bool ok, string reason)
         {
@@ -23,6 +25,7 @@ namespace Tide
             Battle.CheckPointDefense();
             CheckGunRate();
             CheckGunTravel();
+            Battle.CheckCoreLights();
             CheckStorm();
             CheckStormTrail();
             CheckSnipe();
@@ -53,6 +56,8 @@ namespace Tide
         static void CheckGunRate()
         {
             var match = new Battle(99);
+            double[] ammo = { 50000, 500000, 2470000, 1e11 };
+            foreach (var b in match.bases) b.ammo = ammo[b.team];
             int[] counts = new int[4];
             for (int f = 0; f < 60 + Mathf.RoundToInt(10f * TideGame.BasePace / Dt); ++f)
             {
@@ -61,7 +66,7 @@ namespace Tide
                 foreach (Shot shot in match.shots)
                     if (shot.skill == Skill.Gun && shot.age < 1.1f * Dt) ++counts[shot.team];
             }
-            Require(counts.All(n => n == 180), "Expected 18 shots per second per team");
+            Require(counts.All(n => n == 360), "Expected 36 shots per second regardless of ammo");
             Debug.Log("TideChecks: gun shots in 10s per team " + string.Join("/", counts));
         }
 
@@ -78,22 +83,26 @@ namespace Tide
                 Math.Abs(first.energy - (500000 * .03 / Battle.GunRate) * Math.Pow(.8,first.bounces)) < .001,
                 "Gun expired or paid for friendly territory after reflection");
 
-            // Two adjacent shots face the same front. Only one has enough HP to advance.
+            // Both rounds stop at the front. The weaker round can only take one tile.
             first.p = new Vector2(.49f, .4f);
             first.dir = Vector2.right;
             first.energy = 10000;
-            var weak = new Shot { team = 0, skill = Skill.Gun, energy = Battle.CellHp,
-                dir = first.dir, radius = first.radius, p = first.p + Vector2.up * .02f,
+            var weak = new Shot { team = 0, skill = Skill.Gun, energy = Battle.GunCellHp,
+                dir = first.dir, radius = first.radius, p = first.p + Vector2.up * .04f,
                 speed = first.speed, maxAge = float.PositiveInfinity };
             match.shots.Add(weak);
-            for (int y = 390; y <= 430; ++y)
+            for (int y = 380; y <= 460; ++y)
                 for (int x = 500; x < 540; ++x) match.cells[y * Battle.GridSize + x] = 0;
             match.Step(Dt);
             match.Step(Dt);
-            Require(match.shots.Single() == first && first.energy < 10000 && weak.energy == 0,
-                "Gun shots must spend independent budgets at the front");
-            Require(Mathf.Abs(match.gunEnds.Single().point.x - .5f) < .002f,
-                "Gun tip did not stop on the depleted tile");
+            int taken = 0;
+            for (int y = 420; y <= 460; ++y)
+                for (int x = 500; x < 540; ++x)
+                    if ((match.cells[y * Battle.GridSize + x] & 7) == 1) ++taken;
+            Require(match.shots.Count == 0 && first.energy == 0 && weak.energy == 0 && taken == 1 &&
+                (match.cells[400 * Battle.GridSize + 505] & 7) == 1, "Independent gun capture budgets");
+            Require(match.gunEnds.Count == 2 && match.gunEnds.All(e => Mathf.Abs(e.point.x - .5f) < .002f),
+                "Gun tips did not stop at the front");
             for (int i = 0; i < Battle.GunFadeTicks; ++i) match.Step(Dt);
             Require(match.gunEnds.Count == 0, "Gun tip failed to fade");
             Debug.Log("TideChecks: independent gun travel, reflection and exhaustion OK");
@@ -147,7 +156,7 @@ namespace Tide
                 Require(once > initial && twice > once && twice < .25f, "Early storm reach");
                 match = EmptyRange(team);
                 origin = match.bases[team];
-                float large = Fire(33554432);
+                float large = Fire(FullMapStormHp);
                 Require(match.cells.All(c => (c & 7) == team+1) && large == 1, "Uncontested map coverage");
                 Debug.Log($"TideChecks: team {team} seeds {initial:P2} early {once:P2}/{twice:P2} large {large:P2}");
             }
@@ -156,7 +165,7 @@ namespace Tide
         static void CheckStormTrail()
         {
             var match = EmptyRange(0);
-            match.Redeem(0, Skill.Storm, 33554432, Vector2.zero, false);
+            match.Redeem(0, Skill.Storm, FullMapStormHp, Vector2.zero, false);
             for (int i = 0; i < 400 && match.waves.Count > 0; ++i) match.Step(Dt);
             Require(match.waves.Count == 0, "Storm never finished");
             using var field = new StarFluid();
@@ -199,6 +208,8 @@ namespace Tide
             // one member is spent, and a later contact produces its own flash.
             for (int k = 1; k <= 6; ++k)
             {
+                // Give the incoming round a clear path to the moving sniper head.
+                Array.Fill(match.cells, 2u);
                 var bullet = new Shot { team = 1, skill = Skill.Gun, dir = Vector2.left,
                     radius = Battle.GunRadius, p = group.p + Vector2.right * .017f,
                     speed = .72f, maxAge = 1, energy = 200000 };

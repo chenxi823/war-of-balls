@@ -5,7 +5,9 @@ namespace Tide
 {
     public sealed class ArenaView : IDisposable
     {
-        const float Size = 480f, OriginX = 372f;
+        internal const float MeterWidth = 24f, Size = 480f, OriginX = 372f + MeterWidth;
+        internal static Vector2 ToCanvas(Vector2 point) => point * Size + new Vector2(OriginX, 0);
+        internal static Vector2 FromCanvas(Vector2 point) => (point - new Vector2(OriginX, 0)) / Size;
         static readonly Color[] TeamCol =
         {
             new Color(1f, 0.12f, 0.33f, 1f), // Ruby
@@ -201,7 +203,10 @@ namespace Tide
                 DrawTex(new Rect(cx,cy-1.4f,17,2.8f),Texture2D.whiteTexture,tint);
                 DrawCentered(_dotTex,cx+17,cy,3.4f,3.4f,ice);
                 GUI.matrix = gm;
-                float core = 2 * BaseState.CoreRadius * Size;
+                float absorbed = Mathf.Clamp01(1 - (t - b.lastLightTime) / (.16f * TideGame.BasePace));
+                if (absorbed > 0)
+                    DrawCentered(_glowTex,cx,cy,26,26,WithA(ice,.52f*absorbed));
+                float core = 2 * BaseState.CoreRadius * Size + 1.3f * absorbed;
                 DrawCentered(_disc,cx,cy,core,core,TeamHot[i]);
                 DrawCentered(_disc,cx,cy,7.8f,7.8f,tint);
                 DrawCentered(_disc,cx,cy,3,3,Color.white);

@@ -7,7 +7,7 @@ namespace Tide
 {
     internal static class TideGui
     {
-        // Rotate in the 852 x 480 canvas before applying viewport scale and letterboxing.
+        // Rotate in canvas coordinates before applying viewport scale and letterboxing.
         internal static Matrix4x4 Rotated(Matrix4x4 viewport, float degrees, Vector2 center)
         {
             Vector3 p = center;
@@ -20,6 +20,16 @@ namespace Tide
     {
         private const float RefW = 852f;
         private const float RefH = 480f;
+        private const float MatchWidth = ArenaView.OriginX + ArenaView.Size + ArenaView.MeterWidth;
+
+        // Menus and controls retain their original canvas. The match has two
+        // extra columns outside the square arena. Use the same fit for aiming.
+        private static void MatchViewport(out float scale, out Vector2 offset)
+        {
+            ComputeViewport(out float uiScale, out _, out _);
+            scale = Mathf.Min(Screen.width / MatchWidth, Screen.height / RefH) / uiScale;
+            offset = new Vector2(RefW - MatchWidth * scale, RefH * (1f - scale)) * .5f;
+        }
 
         private const float BattleDt = 1f / 60f;
         private const float TableDt = 1f / 120f;
@@ -236,8 +246,16 @@ namespace Tide
                 {
                     if (!_showingResults || _resultsElapsed < .6f)
                     {
+                        var ui = GUI.matrix;
+                        MatchViewport(out float fit, out var origin);
+                        GUI.matrix = ui * Matrix4x4.TRS(origin, Quaternion.identity, new Vector3(fit,fit,1));
                         _arena.Draw(_battle, _territory);
+                        DrawLightMeters();
                         _pinView.Draw(_table, _battle.time);
+                        DrawLevelAwards();
+                        if (_page == Page.Match && !_showingResults) DrawAim();
+                        GUI.matrix = ui;
+                        GUI.color = Color.white;
                     }
                     if (_showingResults)
                     {
@@ -246,7 +264,6 @@ namespace Tide
                     }
                     else if (_page == Page.Match)
                     {
-                        DrawAim();
                         if (_hudVisible && _controlsTimer > 0f) DrawControlsStrip();
                     }
                 }
@@ -301,6 +318,7 @@ namespace Tide
             _fastForwarding = false;
             _cachedSeconds = -1;
             _cachedSeed = int.MinValue;
+            Array.Clear(_eta, 0, _eta.Length);
 
             _table = new PinTable(_seed);
             _battle = new Battle(_seed) { commander = _player };

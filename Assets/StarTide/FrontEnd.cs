@@ -292,7 +292,8 @@ namespace Tide
                 _battle.aimPoint = null;
                 return;
             }
-            Vector2 p = (pointer - new Vector2(372, 0)) / 480f;
+            MatchViewport(out float fit, out var origin);
+            Vector2 p = ArenaView.FromCanvas((pointer - origin) / fit);
             bool inside = p.x >= 0 && p.x <= 1 && p.y >= 0 && p.y <= 1 && _hoverBtn < 0;
             if (release || (_focusTarget >= 0 && !_battle.bases[_focusTarget].alive))
                 _focusTarget = -1;

@@ -272,9 +272,10 @@ namespace Tide
                     Word(new Rect(222,357,408,21),"点击阵营出战     /     ← →  选择      Enter  确认",9.6f,Gold);
                     break;
                 case Page.Guide:
-                    GuideLine(149,"01   弹珠","倍率越高，槽口越窄。落到传送带上触发技能。\n同值球逐渐缩小，气流增强，后期趋于稳定。");
-                    GuideLine(207,"02   争夺","两倍盾半径内，炮口以十五倍转速自动近防。\n阵亡时，剩余弹珠合成一颗大球，朝随机方向发射。");
-                    GuideLine(265,"03   操作","战场内移动鼠标瞄准，左键锁定敌方，右键解锁。\n移出战场可自动射击。按 1 至 4 调速，Esc 暂停。");
+                    GuideLine(135,"01   弹珠","倍率越高，槽口越窄。落到传送带上触发技能。\n同值球逐渐缩小，气流增强，后期趋于稳定。");
+                    GuideLine(183,"02   争夺","普攻沿边界占地。两倍盾半径内以十五倍转速自动近防。\n阵亡时，剩余弹珠合成一颗大球，朝随机方向发射。");
+                    GuideLine(231,"03   升级","全图占满后，每秒有 50 个光点飞向所属方的核心。\n每吸收 6000 个升一级，左侧增加一颗同色弹珠。");
+                    GuideLine(279,"04   操作","战场内移动鼠标瞄准，左键锁定敌方，右键解锁。\n移出战场可自动射击。按 1 至 4 调速，Esc 暂停。");
                     RailButton(Row(0),"返回",true);
                     break;
                 case Page.Settings:
@@ -331,13 +332,13 @@ namespace Tide
             var col = SideColors[_player];
             if (home.alive)
             {
-                Vector2 center = home.p * 480f + new Vector2(372,0);
+                Vector2 center = ArenaView.ToCanvas(home.p);
                 Arrow(center.x-23,center.y,1,col);
                 Arrow(center.x+23,center.y,-1,col);
                 Vector2? target = home.defenseAim ?? _battle.aimPoint;
                 if (target.HasValue)
                 {
-                    var point = target.Value * 480f + new Vector2(372,0);
+                    var point = ArenaView.ToCanvas(target.Value);
                     bool locked=_focusTarget >= 0 && !home.defenseAim.HasValue;
                     float radius=locked?25+1.8f*Mathf.Sin(Time.unscaledTime*4):8;
                     for (int i=0;i<4;i++)
@@ -355,7 +356,7 @@ namespace Tide
                 string caption = !home.alive ? Sides[_player]+"已淘汰   ·   继续观战" :
                     _focusTarget>=0 ? "已锁定"+Sides[_focusTarget]+"   ·   右键解除" :
                     Sides[_player]+"   ·   移动瞄准   /   左键锁定炮台";
-                var band = new Rect(522,8,180,20);
+                var band = new Rect(ArenaView.OriginX + ArenaView.Size/2 - 90,8,180,20);
                 Box(band, new Color(.01f,.035f,.085f,.89f),_rail);
                 Word(band,caption,9.2f,Pearl);
             }

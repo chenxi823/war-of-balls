@@ -68,6 +68,16 @@ Shader "Hidden/StarTide/ParticleTrails"
                 float radius = abs(i.shape.y);
                 if (i.shape.y < 0)
                 {
+                    // Collectible territory lights use the field's white-hot
+                    // star centre and soft team-coloured corona.
+                    if (i.team >= 16)
+                    {
+                        float d2 = dot(q,q) * _GridSize * _GridSize;
+                        float core = 1.28*exp(-d2*.54) + .14*exp(-d2*.105);
+                        float glow = .36*exp(-d2*.021);
+                        float3 rgb = core*(.94+i.color.rgb*.52) + glow*(i.color.rgb+.17);
+                        return float4(rgb*i.shape.w, 0);
+                    }
                     float d = length(q);
                     float core = 1-smoothstep(radius-_PixelSize*.60, radius+_PixelSize*.60, d);
                     float h = d*d / (radius*radius);
@@ -79,7 +89,7 @@ Shader "Hidden/StarTide/ParticleTrails"
                 }
 
                 // A recaptured cell cannot show a bright ghost of an old path.
-                if (i.team < 8 || i.team >= 12)
+                if (i.team < 8 || (i.team >= 12 && i.team < 16))
                 {
                     int2 cell = clamp((int2)(i.uv * _GridSize), 0, _GridSize - 1);
                     uint owner = _Cells[cell.y * _GridSize + cell.x] & 7u;

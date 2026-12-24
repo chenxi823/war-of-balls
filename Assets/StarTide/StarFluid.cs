@@ -70,6 +70,7 @@ namespace Tide
             _shader.SetVectorArray("_Guards", _guards);
             _shader.SetVectorArray("_Targets", _targets);
             _shader.SetInt("_Tick", battle.tick);
+            _shader.SetInt("_Collecting", battle.MapFull && battle.winner < 0 ? 1 : 0);
             _shader.SetBuffer(_reduce, "_Cells", _cells);
             _shader.SetTexture(_reduce, "_Output", _coverage);
             _shader.Dispatch(_reduce, HaloGroups, HaloGroups, 1);

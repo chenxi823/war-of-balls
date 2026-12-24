@@ -113,13 +113,17 @@ namespace Tide
             Check(!guard.defenseAim.HasValue && guard.dir == Vector2.left, "clear inner tile and restore manual aim");
 
             // Fire through the real defense path, then cross a hostile round
-            // inside the guard circle. Both must survive with only territory costs.
+            // inside the guard circle. Skim the border so the hitboxes overlap
+            // without either gun leaving its own territory.
             foreach (Skill threat in new[] {Skill.Gun, Skill.Storm})
             {
                 battle = new Battle(102);
                 guard = battle.bases[0];
                 Vector2 center = guard.p + Vector2.right * .15f;
-                Vector2 start = center + Vector2.right * .002f;
+                for (int y = 120; y < 140; ++y)
+                    Array.Fill(battle.cells, y < 130 ? 1u : 2u, y*GridSize + 260, 40);
+                float offset = threat == Skill.Gun ? .0017f : .0022f;
+                Vector2 start = center + new Vector2(.002f, offset);
                 Shot incoming;
                 if (threat == Skill.Storm)
                 {
@@ -143,7 +147,7 @@ namespace Tide
                 Check(guard.defenseAim == start, "acquire " + threat);
                 battle.FireGun(0, guard);
                 var outgoing = battle.shots[battle.shots.Count-1];
-                outgoing.p = center - .004f * Vector2.right;
+                outgoing.p = center - new Vector2(.004f, .0017f);
                 battle.StepProjectiles(dt);
                 Check(outgoing.p.x > incoming.p.x && incoming.energy > 0 && outgoing.energy > 0 &&
                     battle.flashes.Count == 0, "pass through " + threat + " inside 2R");

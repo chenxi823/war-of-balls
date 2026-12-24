@@ -19,24 +19,16 @@ sysinfo.txt
 
 # Builds & packages
 /[Bb]uild/
-/[Bb]uilds/*
-!/Builds/StarTide/
-!/Builds/StarTide-Windows-x64.zip
-/Builds/StarTide/*_BurstDebugInformation_DoNotShip/
-/Builds/StarTide/*_BackUpThisFolder_ButDontShipItWithYourGame/
+/[Bb]uilds/
 *.apk
 *.aab
 *.unitypackage
 *.app
 
-# Screenshots, captures & ops
+# Local references, captures and test runs
+/example/
 /[Ss]creenshots/
-/[Cc]aptures/*
-!/Captures/StarTide-*.mp4
-!/Captures/StarTide-*.jpg
-!/Captures/StarTide-*.png
-!/Captures/balance.csv
-!/Captures/balance-seed6.csv
+/[Cc]aptures/
 /.ops/*
 !/.ops/build.ps1
 !/.ops/play.ps1

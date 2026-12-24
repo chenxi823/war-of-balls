@@ -7,7 +7,8 @@ namespace Tide
     public sealed partial class Battle
     {
         internal const int GridSize = 1000;
-        internal const double CellHp = 4;
+        internal const double CellHp = 8;
+        internal const double GunCellHp = CellHp / 8;
         internal const float ShortTrail = 1.5f, OrbTrail = 5.5f;
         internal const float StormTrail = .52f * 2.8f / StormSpeed;
         // The renderer reads these very same cells. Low to high: owner + 1 (0 neutral),
@@ -15,10 +16,57 @@ namespace Tide
         internal readonly uint[] cells = new uint[GridSize * GridSize];
         internal int tick;
         readonly int[] _area = new int[5];
+        internal bool MapFull => _area[0] == 0;
 
         // Only the final position is retained for a brief fade, never a live collider.
         internal const int GunFadeTicks = 3;
         internal readonly List<(Vector2 point, int team, int tick)> gunEnds = new(24);
+
+        // Spend a round from the point of impact outwards. Even a weak round
+        // claims the contact cell first, and excess HP never buys penetration.
+        // The radius caps the footprint even when the round has excess HP.
+        internal const int GunCaptureRadius = 16;
+        static readonly Vector2Int[] GunPatch = MakeGunPatch();
+
+        static Vector2Int[] MakeGunPatch()
+        {
+            var offsets = new List<Vector2Int>();
+            for (int y = -GunCaptureRadius; y <= GunCaptureRadius; ++y)
+            for (int x = -GunCaptureRadius; x <= GunCaptureRadius; ++x)
+                if (x*x + y*y <= GunCaptureRadius * GunCaptureRadius)
+                    offsets.Add(new Vector2Int(x, y));
+            offsets.Sort((a, b) => a.sqrMagnitude.CompareTo(b.sqrMagnitude));
+            return offsets.ToArray();
+        }
+
+        bool AtGunFront(int x, int y, Shot s)
+        {
+            // A wave can overtake a round in flight. Don't plant an island
+            // behind the new front. The core can always reclaim its own ground.
+            if ((s.p - bases[s.team].p).sqrMagnitude <= BaseState.CoreRadius * BaseState.CoreRadius)
+                return true;
+            for (int j = Math.Max(y-1, 0); j <= Math.Min(y+1, GridSize-1); ++j)
+            for (int i = Math.Max(x-1, 0); i <= Math.Min(x+1, GridSize-1); ++i)
+                if ((cells[j*GridSize+i] & 7) == s.team + 1) return true;
+            return false;
+        }
+
+        void LandGun(Shot s, int index, uint stamp, int ink)
+        {
+            int cx = index % GridSize, cy = index / GridSize;
+            if (AtGunFront(cx, cy, s))
+            {
+                foreach (var offset in GunPatch)
+                {
+                    int x = cx + offset.x, y = cy + offset.y;
+                    if ((uint)x >= GridSize || (uint)y >= GridSize) continue;
+                    int tile = y*GridSize + x;
+                    if (!Visit(tile, s, stamp, tile == index ? ink : 0)) break;
+                }
+            }
+            s.energy = 0;
+            gunEnds.Add((s.p, s.team, tick));
+        }
 
         void SeedTerritory(BaseState b)
         {
@@ -31,6 +79,7 @@ namespace Tide
                 float dx = x + .5f - cx, dy = y + .5f - cy;
                 if (dx * dx + dy * dy > r * r) continue;
                 cells[y * GridSize + x] = (uint)(b.team + 1);
+                _area[0]--;
                 _area[b.team + 1]++;
             }
         }
@@ -47,8 +96,9 @@ namespace Tide
             uint old = cells[index], owner = old & 7, next = stamp & 7;
             if (owner != next)
             {
-                if (s.energy < CellHp) { s.energy = 0; return false; }
-                s.energy -= CellHp;
+                double cost = s.skill == Skill.Gun ? GunCellHp : CellHp;
+                if (s.energy < cost) { s.energy = 0; return false; }
+                s.energy -= cost;
                 _area[owner]--;
                 _area[next]++;
                 cells[index] = next;
@@ -119,17 +169,13 @@ namespace Tide
                     int index = vertical ? u * GridSize + v : v * GridSize + u;
                     int ink = d2 >= (tail+.5f)*(tail+.5f) ? 0 :
                         Math.Min(15, (int)(15 * (tail + .5f - Mathf.Sqrt(d2)) + .5f));
-                    if (!Visit(index, s, stamp, ink))
+                    if (s.skill == Skill.Gun && (cells[index] & 7) != (stamp & 7))
                     {
-                        // A pellet can run out halfway through a step. Its final tip
-                        // belongs at the exhausted cell, not at the predicted endpoint.
-                        if (s.skill == Skill.Gun)
-                        {
-                            s.p = Vector2.Lerp(a, b, t) / GridSize;
-                            gunEnds.Add((s.p, s.team, tick));
-                        }
+                        s.p = Vector2.Lerp(a, b, t) / GridSize;
+                        LandGun(s, index, stamp, ink);
                         return;
                     }
+                    if (!Visit(index, s, stamp, ink)) return;
                 }
             }
         }

@@ -158,7 +158,8 @@ namespace Tide
             Pick(2);
             yield return wait;
             if (g._page != Page.Match || g._battle?.commander != 2) PlayCheck.Fail("Team start");
-            g.UpdateAim(new Vector2(435,62),true,false);
+            MatchViewport(out float fit, out var origin);
+            g.UpdateAim(origin + ArenaView.ToCanvas(g._battle.bases[0].p) * fit,true,false);
             yield return new WaitForSecondsRealtime(.25f);
             if (g._focusTarget != 0 || g._battle.bases[2].dir.y > -.99f) PlayCheck.Fail("Focus fire");
             g.UpdateAim(Vector2.zero,false,true);

@@ -161,9 +161,32 @@ namespace Tide
             Add(s.p, s.p, color, -s.radius, 1, 1);
         }
 
+        void DrawLights(Battle battle)
+        {
+            foreach (var point in battle.lightPoints)
+            {
+                var home = battle.bases[point.team];
+                float flight = point.age - point.delay;
+                float alpha = Mathf.Clamp01(point.age * 8f);
+                if (!home.alive) alpha *= .42f * Mathf.Clamp01(-flight * 4f);
+                // A short, curved glimmer follows the dot across any territory.
+                float tint = 16 + point.team;
+                Vector2 p = point.Position(home.p);
+                if (flight > 0)
+                {
+                    Vector2 mid = point.Position(home.p, .026f);
+                    Add(point.Position(home.p, .064f), mid, tint, .00060f, 0, .27f);
+                    Add(mid, p, tint, .00078f, .27f, .66f);
+                }
+                else alpha *= .77f + .18f * Mathf.Sin(8 * flight);
+                Add(p, p, tint, -.00164f, 1, alpha);
+            }
+        }
+
         public Texture Composite(Battle battle, Texture background, ComputeBuffer cells)
         {
             _count = 0;
+            DrawLights(battle);
             foreach (Shot s in battle.shots)
                 if (s.skill == Skill.Gun) DrawGun(s);
             foreach (var end in battle.gunEnds)

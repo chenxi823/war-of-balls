@@ -51,7 +51,9 @@ namespace Tide
         private const float GrowthGravity = Gravity * 1.25f;
         private const float MaxSpeed = 460f;
 
-        internal const float OuterWidth = 31f, MiddleWidth = 38f, InnerWidth = 42f;
+        // Keep the clearances in proportion to large marbles. The space saved
+        // on both banks opens the central chute to four full-size marbles.
+        internal const float OuterWidth = 25.5f, MiddleWidth = 31.5f, InnerWidth = 34.5f;
         private const float ChuteEdge = LeftWall + OuterWidth + MiddleWidth + InnerWidth;
         internal const float CushionHalfWidth = CenterX - ChuteEdge - DividerRadius;
         internal const float CushionTop = 202f;
@@ -61,7 +63,7 @@ namespace Tide
         private const float LauncherY = 36f;
         private const float LauncherMaxAngle = 45f;
         private const float LauncherOmega = 2.15f;
-        private const float LaunchSpeed = 205f;
+        private const float LaunchSpeed = 205f, LaunchVariation = 8f;
         private const float InitialLaunchInterval = 0.15f;
         private const float SteadyLaunchInterval = 0.10f;
 
@@ -71,7 +73,7 @@ namespace Tide
         private const float GrowthDuration = 735f;
         private const float GrowthDoublings = 10.5f;
         private const double LiftExponent = 21.5, WarmupDoublings = 15, WindWarmup = 60;
-        private const float RadiusScale = .72f;
+        private const float RadiusScale = .72f, MarbleScale = .8f, MinRadius = 3.55f;
         // Even exceptionally large marbles can just squeeze into a straight ×2.
         private const float MaxRadius = InnerWidth * .5f - DividerRadius - .05f;
 
@@ -217,15 +219,16 @@ namespace Tide
 
             pins = new[]
             {
-                new Vector2(142f, 88f),
-                new Vector2(230f, 88f),
-                new Vector2(98f, 123f),
+                // Fan out from the launcher without pinching off a side lane.
+                new Vector2(126f, 88f),
+                new Vector2(246f, 88f),
+                new Vector2(90f, 123f),
                 new Vector2(186f, 123f),
-                new Vector2(274f, 123f),
-                new Vector2(81f, 159f),
-                new Vector2(141f, 159f),
-                new Vector2(231f, 159f),
-                new Vector2(291f, 159f),
+                new Vector2(282f, 123f),
+                new Vector2(66f, 159f),
+                new Vector2(136f, 159f),
+                new Vector2(236f, 159f),
+                new Vector2(306f, 159f),
                 new Vector2(186f, 194f),
                 new Vector2(186f, 342f),
                 new Vector2(139f, 374f),
@@ -365,7 +368,9 @@ namespace Tide
                     }
                     else
                     {
-                        _launchTimer = SteadyLaunchInterval;
+                        // Leave room at the nozzle for consecutive large returns.
+                        float diameter = balls[balls.Count - 1].radius * 2f;
+                        _launchTimer = Mathf.Max(SteadyLaunchInterval, diameter / (LaunchSpeed - LaunchVariation));
                     }
                 }
             }
@@ -915,7 +920,7 @@ namespace Tide
             Vector2 pos = new Vector2(LauncherX, LauncherY) + dir * spawnDist;
             pos.x = Mathf.Clamp(pos.x, LeftWall + radius + 1f, RightWall - radius - 1f);
             pos.y = Mathf.Max(pos.y, TopWall + radius + 1f);
-            float speed = LaunchSpeed + NextRange(-8f, 8f);
+            float speed = LaunchSpeed + NextRange(-LaunchVariation, LaunchVariation);
 
             balls.Add(new Marble
             {
@@ -987,7 +992,8 @@ namespace Tide
         private float GrowthRadius(float steps)
         {
             float d = steps - _sizeShift;
-            float size = 10f / 3f + RadiusScale * .5f * (d + Mathf.Sqrt(d*d + 1f));
+            // Retain a readable minimum for new marbles, even at maximum wind.
+            float size = Mathf.Max(MinRadius, MarbleScale * (10f / 3f + RadiusScale * .5f * (d + Mathf.Sqrt(d*d + 1f))));
             const float shoulder = MaxRadius - 1f;
             if (size <= shoulder) return size;
             float excess = size - shoulder;
