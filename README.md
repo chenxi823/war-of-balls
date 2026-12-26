@@ -1,12 +1,12 @@
 # 星噬 · StarTide
 
-**[下载 Windows x64 游玩版](https://github.com/chenxi823/war-of-balls/archive/refs/heads/main.zip)**
+**[下载 Windows x64 游玩版](https://github.com/chenxi823/StarTide/archive/refs/heads/main.zip)**
 
-完整解压后打开 `war-of-balls-main`，双击 **`StarTide.exe`**。请保留同目录的文件夹和 DLL。无需安装 Unity，支持离线游玩。
+完整解压后打开 `StarTide-main`，双击 **`StarTide.exe`**。请保留同目录的文件夹和 DLL。无需安装 Unity，支持离线游玩。
 
 本次更新加快了技能带的移动速度。每转完一圈，六格技能都会重新排列。金色星光标出本圈出现两次的技能。已落入技能带的弹珠会保留落下时的技能和数值。
 
-[查看 build-four 的 Unity 源码](https://github.com/chenxi823/war-of-balls/tree/build-four)
+[查看 build-four 的 Unity 源码](https://github.com/chenxi823/StarTide/tree/build-four)
 
 ## 半速观战
 
