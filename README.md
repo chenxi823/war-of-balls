@@ -1,6 +1,6 @@
 # 星噬 · StarTide
 
-这里是 `build-four` 分支的 Unity 源码。想直接玩游戏，可以[下载 Windows x64 游玩版](https://github.com/chenxi823/war-of-balls/archive/refs/heads/main.zip)，完整解压后双击 `StarTide.exe`。请保留可执行文件旁的文件夹和 DLL。
+这里是 `build-four` 分支的 Unity 源码。想直接玩游戏，可以[下载 Windows x64 游玩版](https://github.com/chenxi823/StarTide/archive/refs/heads/main.zip)，完整解压后双击 `StarTide.exe`。请保留可执行文件旁的文件夹和 DLL。
 
 用 Unity 6000.5.7f1 打开仓库根目录，从菜单选择 `StarTide → Build Windows`。构建完成后运行 `Builds/StarTide/StarTide.exe`。本地构建产物、截图和测试数据不随源码发布。
 
