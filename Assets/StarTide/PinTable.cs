@@ -45,7 +45,7 @@ namespace Tide
         private const float BeltOrigin = 20.5f;
         private const float BeltSpacing = 55f;
         private const float BeltPeriod = 330f;
-        private const float BeltSpeed = 4.1f;
+        private const float BeltSpeed = 8.2f;
 
         private const float PinRadius = 5f;
         private const float DividerRadius = 2.5f;
@@ -196,7 +196,9 @@ namespace Tide
         public readonly List<PipeLight> pipes;
         public readonly Vector2[] pins;
         public float[] flash;
-        public static readonly Skill[] belt =
+        private static readonly Skill[] BeltSkills = (Skill[])Enum.GetValues(typeof(Skill));
+        private readonly Skill[] _nextBelt = new Skill[BeltSkills.Length + 1];
+        private readonly Skill[] _belt =
         {
             Skill.Storm,
             Skill.Gun,
@@ -205,6 +207,10 @@ namespace Tide
             Skill.Snipe,
             Skill.Shield
         };
+        internal IReadOnlyList<Skill> Belt => _belt;
+        internal Skill DoubledSkill { get; private set; } = Skill.Storm;
+        private double _lastBeltShuffle = double.NegativeInfinity;
+        internal float BeltShuffleAge => (float)((_elapsed - _lastBeltShuffle) / TideGame.BasePace);
 
         public float offset;
         public float angle;
@@ -218,6 +224,7 @@ namespace Tide
 
         private readonly System.Random _rng;
         private readonly System.Random _delayRng;
+        private readonly System.Random _beltRng;
         private readonly LaunchState[] _launchState = new LaunchState[TeamCount];
         private readonly int[] _relaunchCount = new int[TeamCount];
         private readonly List<BallMeta> _ballMeta;
@@ -239,6 +246,7 @@ namespace Tide
         {
             _rng = new System.Random(seed);
             _delayRng = new System.Random(seed ^ 0x1f37cb);
+            _beltRng = new System.Random(seed ^ 0x5b17a3);
 
             pins = new[]
             {
@@ -315,6 +323,7 @@ namespace Tide
             while (offset >= BeltPeriod)
             {
                 offset -= BeltPeriod;
+                ShuffleBelt();
             }
             while (offset < 0f)
             {
@@ -1110,6 +1119,39 @@ namespace Tide
                 _launchState[team] == LaunchState.Reviving || _launchState[team] == LaunchState.Eliminated;
         }
 
+        private void ShuffleBelt()
+        {
+            // Pick once before trying orders so all five skills remain equally likely.
+            DoubledSkill = BeltSkills[_beltRng.Next(BeltSkills.Length)];
+            BeltSkills.CopyTo(_nextBelt, 0);
+            _nextBelt[BeltSkills.Length] = DoubledSkill;
+            do
+            {
+                for (int i = _nextBelt.Length - 1; i > 0; --i)
+                {
+                    int j = _beltRng.Next(i + 1);
+                    (_nextBelt[i], _nextBelt[j]) = (_nextBelt[j], _nextBelt[i]);
+                }
+            } while (!IsNewBeltOrder());
+            _nextBelt.CopyTo(_belt, 0);
+            _lastBeltShuffle = _elapsed;
+        }
+
+        private bool IsNewBeltOrder()
+        {
+            for (int i = 0; i < _belt.Length; ++i)
+                if (_nextBelt[i] == _belt[i]) return false;
+
+            // A shifted copy still has the same cyclic order.
+            for (int shift = 1; shift < _belt.Length; ++shift)
+            {
+                int i = 0;
+                while (i < _belt.Length && _nextBelt[i] == _belt[(i + shift) % _belt.Length]) ++i;
+                if (i == _belt.Length) return false;
+            }
+            return true;
+        }
+
         private Skill SkillAt(float x)
         {
             float u = x - BeltOrigin - offset;
@@ -1120,8 +1162,8 @@ namespace Tide
             }
             int idx = (int)(u / BeltSpacing);
             if (idx < 0) idx = 0;
-            else if (idx >= belt.Length) idx = belt.Length - 1;
-            return belt[idx];
+            else if (idx >= _belt.Length) idx = _belt.Length - 1;
+            return _belt[idx];
         }
 
         // One radius for the launcher, live collisions and rendering. Round

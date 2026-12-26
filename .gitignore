@@ -30,6 +30,9 @@ sysinfo.txt
 /music resource/
 /[Ss]creenshots/
 /[Cc]aptures/
+# Local trailer projects, footage and render caches
+/promo/
+/Trailer60/
 /.ops/*
 !/.ops/build.ps1
 !/.ops/play.ps1

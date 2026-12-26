@@ -102,6 +102,7 @@ namespace Tide
                     throw new Exception("Launcher arc and firing direction must reach both 65 degree limits");
             }
             CheckBounce();
+            CheckBeltShuffle();
             CheckSkillDelay();
             CheckReviveMarbles();
 
@@ -257,14 +258,70 @@ namespace Tide
             Expect(other.v.x-m.v.x,85f);
         }
 
+        private static void CheckBeltShuffle()
+        {
+            const float dt = 1f/120;
+            var table = new PinTable(17);
+            var replay = new PinTable(17);
+            table._queue.Clear();
+            replay._queue.Clear();
+            var previous = (Skill[])table._belt.Clone();
+            var copies = new int[5];
+            var counts = new int[5];
+            if (table.DoubledSkill != Skill.Storm || !float.IsPositiveInfinity(table.BeltShuffleAge))
+                throw new Exception("Opening belt must have two storms and no shuffle effect");
+
+            for (int lap = 0; lap < 64; ++lap)
+            {
+                // Step a full lap, then exercise the boundary directly on subsequent laps.
+                if (lap > 0) table.offset = replay.offset = BeltPeriod - BeltSpeed*dt*.5f;
+                int ticks = 0;
+                do
+                {
+                    if (++ticks > 4900) throw new Exception("Belt did not complete a lap");
+                    table.Step(dt);
+                    replay.Step(dt);
+                } while (table.BeltShuffleAge != 0);
+                if (lap == 0 && Mathf.Abs(ticks*dt/TideGame.BasePace - 80.5f) > .03f)
+                    throw new Exception("Unexpected skill belt speed");
+
+                ++copies[(int)table.DoubledSkill];
+                Array.Clear(counts,0,counts.Length);
+                for (int i = 0; i < previous.Length; ++i)
+                {
+                    Skill tile = table.Belt[i];
+                    if (tile == previous[i] || tile != replay.Belt[i] ||
+                        tile != table.SkillAt(BeltOrigin + (i+.5f)*BeltSpacing + table.offset))
+                        throw new Exception("Unchanged tile, replay mismatch or wrong landing on shuffle");
+                    ++counts[(int)tile];
+                }
+                string oldOrder = string.Join(",", previous);
+                if ((oldOrder + "," + oldOrder).Contains(string.Join(",", table.Belt)))
+                    throw new Exception("Belt only rotated instead of shuffling");
+                for (int i = 0; i < counts.Length; ++i)
+                    if (counts[i] != (i == (int)table.DoubledSkill ? 2 : 1))
+                        throw new Exception("Expected one doubled skill and four single skills");
+                table._belt.CopyTo(previous, 0);
+                table.Step(0);
+                if (table.BeltShuffleAge != 0) throw new Exception("Shuffle advanced while paused");
+                // Unrelated marble and skill timing rolls must not affect the next shuffle.
+                table._rng.Next();
+                table._delayRng.Next();
+            }
+            if (Array.Exists(copies, n => n == 0)) throw new Exception("Missing doubled skill");
+            Debug.Log($"TideChecks: 64 belt shuffles, copies {string.Join("/",copies)}, replay and landings OK");
+        }
+
         private static void CheckSkillDelay()
         {
             var expected = new[] { Skill.Storm, Skill.Gun, Skill.Storm, Skill.Orb, Skill.Snipe, Skill.Shield };
-            if (belt.Length != expected.Length) throw new Exception("Expected six skill tiles");
             const float dt = 1f/120;
             int[] Run(bool eliminate)
             {
-                var table = new PinTable(73) { _initialPending = 0 };
+                // Wrap on the second step, while all six original skills are in flight.
+                var table = new PinTable(73) { _initialPending = 0, offset = BeltPeriod - 1.5f*BeltSpeed*dt };
+                var belt = table._belt;
+                if (belt.Length != expected.Length) throw new Exception("Expected six skill tiles");
                 table._queue.Clear();
                 int[] cast = new int[belt.Length];
                 int step = 0, lands = 0, deaths = 0;

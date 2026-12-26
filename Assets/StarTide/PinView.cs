@@ -197,7 +197,7 @@ namespace Tide
                 GUI.DrawTexture(BoardRect, _boardTex);
                 DrawConstellations(time);
                 DrawWindWisps(_windTime, table.WindProgress);
-                DrawBelt(table.offset);
+                DrawBelt(table);
                 DrawPipeLights(table.pipes);
                 DrawPegs(table.pins, table.flash);
 
@@ -467,7 +467,10 @@ namespace Tide
             GUI.matrix = baseM;
         }
 
-        private void DrawBelt(float offset)
+        private static float BeltTileX(int i, float offset) =>
+            BeltOrigin + Mathf.Repeat((i + .5f) * BeltSpacing + offset, BeltPeriod);
+
+        private void DrawBelt(PinTable table)
         {
             // Scale the clip rectangle and its contents together to keep the
             // label glyphs sharp at large window sizes, including wraparound.
@@ -476,10 +479,10 @@ namespace Tide
             GUI.BeginGroup(new Rect(BeltClipLeft*2,840,BeltPeriod*2,84));
             try
             {
-                for (int i = 0; i < PinTable.belt.Length; i++)
+                for (int i = 0; i < table.Belt.Count; i++)
                 {
-                    float x = Mathf.Repeat(48f - BeltOrigin + i*BeltSpacing + offset,BeltPeriod) + BeltOrigin - BeltClipLeft;
-                    int skill = (int)PinTable.belt[i];
+                    float x = BeltTileX(i, table.offset) - BeltClipLeft;
+                    int skill = (int)table.Belt[i];
                     DrawTile(x,skill);
                     if (x < BeltButtonW/2) DrawTile(x+BeltPeriod,skill);
                     if (x > BeltPeriod-BeltButtonW/2) DrawTile(x-BeltPeriod,skill);
@@ -491,6 +494,64 @@ namespace Tide
             GUI.matrix = TideGui.Rotated(m,180,new Vector2(BeltClipRight-5,441));
             GUI.DrawTexture(new Rect(BeltClipRight-10,420,10,42),_edgeFadeTex);
             GUI.matrix = m;
+            if (table.BeltShuffleAge < 1.4f) DrawBeltShuffle(table, table.BeltShuffleAge);
+        }
+
+        // Use the match clock so a pause or seek freezes the glints on the right tiles.
+        private void DrawBeltShuffle(PinTable table, float age)
+        {
+            float sweep = Mathf.Clamp01(age / .48f);
+            if (sweep < 1f)
+            {
+                float fade = Mathf.Clamp01((1f - sweep) * 5f) * Intensity;
+                for (int side = -1; side <= 1; side += 2)
+                {
+                    float x = PinTable.CenterX + side * sweep * BeltPeriod * .5f;
+                    GUI.color = new Color(.32f,.82f,1f,.86f*fade);
+                    GUI.DrawTexture(new Rect(x-45,408,90,24),_glowTex);
+                    GUI.color = new Color(.8f,.96f,1f,fade);
+                    GUI.DrawTexture(new Rect(x-28-side*15,418.5f,56,3),_sparkTex);
+                    GUI.DrawTexture(new Rect(x-12,408,24,24),_starTex);
+                }
+            }
+
+            for (int i = 0; i < table.Belt.Count; ++i)
+            {
+                float x = BeltTileX(i, table.offset);
+                Skill skill = table.Belt[i];
+                Color ink = SkillInk[(int)skill];
+                // A wave travels out from the middle, leaving the two matching tiles lit.
+                float t = (age - Mathf.Abs(x - PinTable.CenterX) * .48f / (BeltPeriod * .5f)) / .62f;
+                if (t >= 0f && t < 1f)
+                {
+                    float bloom = (1f-t) * (1f-t) * Intensity;
+                    float r = 7f + 19f * (1f - (1f-t)*(1f-t));
+                    GUI.color = new Color(ink.r,ink.g,ink.b,.58f*bloom);
+                    GUI.DrawTexture(new Rect(x-32,425,64,44),_glowTex);
+                    GUI.DrawTexture(new Rect(x-r,447-r*.56f,2*r,r*1.12f),_ringTex);
+                    for (int j = 0; j < 6*Intensity; ++j)
+                    {
+                        float a = i*1.7f + j*2.4f;
+                        float px = x + Mathf.Cos(a)*r*.94f;
+                        float py = 447 + Mathf.Sin(a)*r*.59f - 10*t;
+                        float size = (j%2 == 0 ? 6f : 4f) * (1f-t);
+                        GUI.color = Color.Lerp(ink,Color.white,.6f);
+                        GUI.DrawTexture(new Rect(px-size,py-size,2*size,2*size),_starTex);
+                    }
+                }
+                if (skill != table.DoubledSkill) continue;
+                float gold = Mathf.Sin(Mathf.PI * age / 1.4f) * Intensity;
+                GUI.color = new Color(1,.68f,.2f,gold);
+                GUI.DrawTexture(new Rect(x-30,447,60,25),_glowTex);
+                GUI.color = new Color(1,.9f,.57f,gold);
+                GUI.DrawTexture(new Rect(x-24,458,48,3),_sparkTex);
+                for (int side = -1; side <= 1; side += 2)
+                {
+                    float px = x + side * (9f + 10f * gold);
+                    GUI.DrawTexture(new Rect(px-7,452.5f,14,14),_starTex);
+                }
+            }
+            GUI.color = Color.white;
         }
 
         private void DrawTile(float x, int skill)
