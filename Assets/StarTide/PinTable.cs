@@ -89,6 +89,7 @@ namespace Tide
 
         private struct BallMeta
         {
+            public GrowthTrack track;
             public float stuckTime;
             public float anchorTimer;
             public Vector2 anchorPos;
@@ -100,12 +101,14 @@ namespace Tide
         private struct PipeMeta
         {
             public float duration;
+            public GrowthTrack track;
         }
 
         private struct QueuedLaunch
         {
             public int team;
             public double value;
+            public GrowthTrack track;
         }
 
         private enum LaunchState { Active, Reviving, Revived, Eliminated }
@@ -220,7 +223,7 @@ namespace Tide
         internal Action<SkillFlight> Landed;
         internal IReadOnlyList<SkillFlight> Flights => _flights;
         internal float Progress(SkillFlight flight) =>
-            (float)((_elapsed - flight.start) / (flight.due - flight.start));
+            flight.due <= flight.start ? 1f : (float)((_elapsed - flight.start) / (flight.due - flight.start));
 
         private readonly System.Random _rng;
         private readonly System.Random _delayRng;
@@ -242,8 +245,11 @@ namespace Tide
         private float _launchTimer;
         private int _initialPending;
 
-        public PinTable(int seed)
+        public PinTable(int seed) : this(seed, null) { }
+
+        internal PinTable(int seed, LabRules lab)
         {
+            _lab = lab;
             _rng = new System.Random(seed);
             _delayRng = new System.Random(seed ^ 0x1f37cb);
             _beltRng = new System.Random(seed ^ 0x5b17a3);
@@ -282,12 +288,13 @@ namespace Tide
             angle = LauncherMaxAngle * Mathf.Sin(_launcherPhase);
             _launchTimer = 0f;
 
-            // Start 3 balls per faction interleaved round-robin every 0.15s.
-            for (int i = 0; i < InitialBallsPerTeam; i++)
+            // Interleave the factions, including unequal experimental rosters.
+            int rounds = lab == null ? InitialBallsPerTeam : PrepareLab(seed);
+            for (int i = 0; i < rounds; i++)
             {
                 for (int team = 0; team < TeamCount; team++)
                 {
-                    _queue.Add(new QueuedLaunch { team = team, value = BaseValue });
+                    if (lab == null || (!IsDead(team) && i < lab.teams[team].balls)) AddFresh(team);
                 }
             }
 
@@ -319,20 +326,18 @@ namespace Tide
             _pendingImpacts.Clear();
 
             // Belt scroll wrapped to [0, 330).
-            offset += BeltSpeed * dt;
-            while (offset >= BeltPeriod)
+            if (_lab == null)
             {
-                offset -= BeltPeriod;
-                ShuffleBelt();
+                offset += BeltSpeed * dt;
+                while (offset >= BeltPeriod)
+                {
+                    offset -= BeltPeriod;
+                    ShuffleBelt();
+                }
+                while (offset < 0f) offset += BeltPeriod;
+                if (offset >= BeltPeriod) offset = 0f;
             }
-            while (offset < 0f)
-            {
-                offset += BeltPeriod;
-            }
-            if (offset >= BeltPeriod)
-            {
-                offset = 0f;
-            }
+            else StepLab(dt);
 
             // Oscillating launcher angle (degrees clockwise from straight down).
             _launcherPhase += LauncherOmega * dt;
@@ -373,9 +378,10 @@ namespace Tide
                     pipe.progress = 1f;
                     int team = pipe.team;
                     double value = pipe.value;
+                    GrowthTrack track = _pipeMeta[i].track;
                     pipes.RemoveAt(i);
                     _pipeMeta.RemoveAt(i);
-                    EnqueueLaunch(team, value);
+                    EnqueueLaunch(team, value, track);
                 }
             }
 
@@ -384,14 +390,20 @@ namespace Tide
             {
                 _launchTimer -= dt;
             }
-            if (_queue.Count > 0 && _launchTimer <= 0f)
+            int ready = _lab == null ? (_queue.Count > 0 && _launchTimer <= 0f ? 0 : -1) : ReadyLaunch(dt);
+            if (ready >= 0)
             {
-                QueuedLaunch next = _queue[0];
-                _queue.RemoveAt(0);
+                QueuedLaunch next = _queue[ready];
+                _queue.RemoveAt(ready);
                 if (!IsDead(next.team))
                 {
-                    SpawnMarble(next.team, next.value);
-                    if (_initialPending > 0)
+                    SpawnMarble(next.team, next.value, next.track);
+                    if (_lab != null)
+                    {
+                        if (ready < _initialPending) _initialPending--;
+                        StartLaunchCooldown(next.team);
+                    }
+                    else if (_initialPending > 0)
                     {
                         _initialPending--;
                         _launchTimer = InitialLaunchInterval;
@@ -410,8 +422,12 @@ namespace Tide
             {
                 Marble m = balls[i];
                 BallMeta meta = _ballMeta[i];
-                m.radius = GrowthRadius(meta.valueSteps);
-                meta.lift = LiftFactor(m.value, _liftMass);
+                if (_lab == null)
+                {
+                    m.radius = GrowthRadius(meta.valueSteps);
+                    meta.lift = LiftFactor(m.value, _liftMass);
+                }
+                else RefreshLabMarble(m, ref meta);
                 _ballMeta[i] = meta;
             }
             int subSteps = dt > (1f / 180f) ? Mathf.CeilToInt(dt * 240f) : 1;
@@ -456,7 +472,8 @@ namespace Tide
                 SkillFlight ev = _flights[last];
                 if (ev.due > _elapsed) break;
                 _flights.RemoveAt(last);
-                Redeem?.Invoke(ev.team, ev.skill, ev.amount, ev.point, false);
+                if (_lab == null) Redeem?.Invoke(ev.team, ev.skill, ev.amount, ev.point, false);
+                else RedeemLab(ev);
             }
         }
 
@@ -464,7 +481,7 @@ namespace Tide
         // replacement marbles here, never their old values.
         public double SuspendForRevive(int team)
         {
-            if (team < 0 || team >= TeamCount || _launchState[team] != LaunchState.Active) return 0;
+            if (IsDead(team) || (_lab == null && _launchState[team] != LaunchState.Active)) return 0;
             _launchState[team] = LaunchState.Reviving;
             return ClearTeam(team, includeFlights: false, out _relaunchCount[team]);
         }
@@ -473,7 +490,7 @@ namespace Tide
         {
             if (team < 0 || team >= TeamCount || _launchState[team] != LaunchState.Reviving) return;
             _launchState[team] = LaunchState.Revived;
-            for (int i = 0; i < _relaunchCount[team]; ++i) EnqueueLaunch(team, BaseValue);
+            for (int i = 0; i < _relaunchCount[team]; ++i) EnqueueLaunch(team, FreshValue(team));
             _relaunchCount[team] = 0;
         }
 
@@ -482,6 +499,7 @@ namespace Tide
             if (team < 0 || team >= TeamCount || _launchState[team] == LaunchState.Eliminated) return;
             _launchState[team] = LaunchState.Eliminated;
             _relaunchCount[team] = 0;
+            if (_lab != null) _population[team] = 0;
             double total = ClearTeam(team, includeFlights: true, out _);
             if (total > 0) Redeem?.Invoke(team, Skill.Orb, total, Vector2.zero, true);
         }
@@ -532,12 +550,14 @@ namespace Tide
                 }
             }
 
-            return total;
+            return _lab == null ? total : LabRules.Cap(total);
         }
 
-        public void Bonus(int team)
+        public bool Bonus(int team)
         {
-            EnqueueLaunch(team, BaseValue);
+            if (IsDead(team) || (_lab != null && !CanAdd(team))) return false;
+            AddFresh(team);
+            return true;
         }
 
         private void SimulateSubStep(float dt)
@@ -550,7 +570,9 @@ namespace Tide
                 {
                     meta.impactCooldown -= dt;
                 }
-                m.v.y += (m.IsHeavy ? HeavyGravity : GrowthGravity) * dt;
+                float gravity = _lab == null ? (m.IsHeavy ? HeavyGravity : GrowthGravity)
+                    : _lab.teams[m.team].gravity * (m.IsHeavy ? 1.25f : 1f);
+                m.v.y += gravity * dt;
                 ApplyAirCushion(m, meta.lift, dt);
 
                 // Clamp speed to prevent tunneling or runaway energy.
@@ -581,7 +603,7 @@ namespace Tide
                 ResolvePins(m, ref meta);
                 ResolveCapsules(m, ref meta);
 
-                if (TryCaptureMultiplier(m))
+                if (TryCaptureMultiplier(m, meta.track))
                 {
                     balls.RemoveAt(i);
                     _ballMeta.RemoveAt(i);
@@ -599,7 +621,14 @@ namespace Tide
                     double amount = m.value;
                     balls.RemoveAt(i);
                     _ballMeta.RemoveAt(i);
-                    EnqueueLaunch(team, BaseValue);
+                    double fresh = FreshValue(team);
+                    if (_lab != null)
+                    {
+                        fresh = Math.Max(fresh, LabRules.Cap(amount * _lab.teams[team].inherit));
+                        landed = PickLabSkill(_lab.teams[team], _labRng, landed);
+                    }
+                    EnqueueLaunch(team, fresh);
+                    if ((int)landed < 0 || amount <= 0) continue;
                     // Lock the belt result now. The transfer follows the same
                     // match clock as the board, including pause, speed and seek.
                     var flight = new SkillFlight
@@ -609,7 +638,7 @@ namespace Tide
                         amount = amount,
                         point = hitPoint,
                         start = _elapsed,
-                        due = _elapsed + (2.0 + 2.0 * _delayRng.NextDouble()) * TideGame.BasePace
+                        due = _elapsed + FlightDelay(team) * TideGame.BasePace
                     };
                     int insert = _flights.Count;
                     while (insert > 0 && _flights[insert - 1].due <= flight.due) --insert;
@@ -681,7 +710,7 @@ namespace Tide
 
         private void ResolveWalls(Marble m, ref BallMeta meta)
         {
-            const float restitution = 0.75f * BounceScale;
+            float restitution = 0.75f * BounceScale * Bounce(m.team);
             float minX = LeftWall + m.radius;
             float maxX = RightWall - m.radius;
             float minY = TopWall + m.radius;
@@ -795,11 +824,13 @@ namespace Tide
                     float outVn = Vector2.Dot(bounce, normal);
                     if (outVn < minRebound) bounce += normal * (minRebound - outVn);
                     // The lower pegs guide marbles onto the skill belt.
-                    m.v = tangent + (pin.y < CushionBottom ? ObstacleRebound(bounce) : bounce);
+                    m.v = tangent + (pin.y < CushionBottom ? ObstacleRebound(bounce) : bounce) * Bounce(m.team);
 
                     if (-vn > 18f)
                     {
                         flash[i] = FlashDuration;
+                        if (_lab != null)
+                            m.value = LabRules.Cap(m.value * _lab.teams[m.team].pinFactor);
                         QueueImpact(m.team, new Vector2(pin.x + nx * PinRadius, pin.y + ny * PinRadius), 0, ref meta);
                     }
                 }
@@ -911,7 +942,7 @@ namespace Tide
                         bounce.x += nudgeSide * NextRange(45f, 75f);
                     }
 
-                    m.v = tangent + ObstacleRebound(bounce);
+                    m.v = tangent + ObstacleRebound(bounce) * Bounce(m.team);
                 }
             }
         }
@@ -947,7 +978,7 @@ namespace Tide
             }
         }
 
-        private bool TryCaptureMultiplier(Marble m)
+        private bool TryCaptureMultiplier(Marble m, GrowthTrack track)
         {
             if (m.p.y < 246f || m.p.y > 286f)
             {
@@ -961,7 +992,8 @@ namespace Tide
                 {
                     if (m.p.y >= slot.mouth.y - 6f && m.p.y <= slot.mouth.y + 12f && m.v.y > -20f)
                     {
-                        double newValue = m.value * slot.multiplier;
+                        double newValue = _lab == null ? m.value * slot.multiplier
+                            : CaptureLab(m, slot.multiplier, ref track);
                         float duration = Mathf.Clamp(slot.pipeDuration + NextRange(-0.02f, 0.02f), 0.55f, 0.80f);
                         pipes.Add(new PipeLight
                         {
@@ -970,7 +1002,7 @@ namespace Tide
                             progress = 0f,
                             value = newValue
                         });
-                        _pipeMeta.Add(new PipeMeta { duration = duration });
+                        _pipeMeta.Add(new PipeMeta { duration = duration, track = track });
                         _pendingImpacts.Add(new PendingImpact
                         {
                             team = m.team,
@@ -988,12 +1020,12 @@ namespace Tide
 
         private void ResolveBallCollisions()
         {
-            const float restitution = 0.85f * BounceScale;
             int count = balls.Count;
 
             for (int i = 0; i < count; i++)
             {
                 Marble a = balls[i];
+                if (_lab != null && !_lab.teams[a.team].collide) continue;
                 for (int j = i + 1; j < count; j++)
                 {
                     Marble b = balls[j];
@@ -1005,6 +1037,17 @@ namespace Tide
                     if (distSq >= minDist * minDist)
                     {
                         continue;
+                    }
+                    if (_lab != null)
+                    {
+                        if (!_lab.teams[b.team].collide) continue;
+                        if (a.team == b.team && _lab.teams[a.team].merge != 0)
+                        {
+                            MergeLab(i, j);
+                            --count;
+                            --j;
+                            continue;
+                        }
                     }
 
                     float dist = Mathf.Sqrt(distSq);
@@ -1043,6 +1086,7 @@ namespace Tide
                     float velAlongNormal = rvx * nx + rvy * ny;
                     if (velAlongNormal < 0f)
                     {
+                        float restitution = 0.85f * BounceScale * (.5f * (Bounce(a.team) + Bounce(b.team)));
                         float jImpulse = -(1f + restitution) * velAlongNormal / invSum;
                         float ix = jImpulse * nx;
                         float iy = jImpulse * ny;
@@ -1055,10 +1099,10 @@ namespace Tide
             }
         }
 
-        private void SpawnMarble(int team, double value)
+        private void SpawnMarble(int team, double value, GrowthTrack track = default)
         {
-            float steps = (float)Math.Log(value / BaseValue, 2.0);
-            float radius = GrowthRadius(steps);
+            float steps = (float)Math.Log(Math.Max(value, 1d) / BaseValue, 2.0);
+            float radius = _lab == null ? GrowthRadius(steps) : LabRadius(team, value, track);
             float rad = angle * Mathf.Deg2Rad;
             var dir = new Vector2(Mathf.Sin(rad), Mathf.Cos(rad));
             float spawnDist = Mathf.Max(14f, radius + 4f);
@@ -1079,6 +1123,7 @@ namespace Tide
 
             _ballMeta.Add(new BallMeta
             {
+                track = track,
                 stuckTime = 0f,
                 anchorTimer = 0f,
                 anchorPos = pos,
@@ -1094,13 +1139,13 @@ namespace Tide
             });
         }
 
-        private void EnqueueLaunch(int team, double value)
+        private void EnqueueLaunch(int team, double value, GrowthTrack track = default)
         {
             if (IsDead(team))
             {
                 return;
             }
-            _queue.Add(new QueuedLaunch { team = team, value = value });
+            _queue.Add(new QueuedLaunch { team = team, value = value, track = track });
         }
 
         private void QueueImpact(int team, Vector2 point, int kind, ref BallMeta meta)
@@ -1168,9 +1213,10 @@ namespace Tide
 
         // One radius for the launcher, live collisions and rendering. Round
         // off the last unit of growth so the widest slot remains passable.
-        private float GrowthRadius(float steps)
+        private float GrowthRadius(float steps) => RadiusAt(steps - _sizeShift);
+
+        private static float RadiusAt(float d)
         {
-            float d = steps - _sizeShift;
             // Retain a readable minimum for new marbles, even at maximum wind.
             float size = Mathf.Max(MinRadius, MarbleScale * (10f / 3f + RadiusScale * .5f * (d + Mathf.Sqrt(d*d + 1f))));
             const float shoulder = MaxRadius - 1f;

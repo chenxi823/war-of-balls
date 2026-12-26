@@ -330,12 +330,18 @@ namespace Tide
                     return (float)patch.GetPixels32().Average(c => c.r);
                 }
                 float fresh = Red();
+                // Replay this storm with the same low 22 timestamp bits, one
+                // period later. The animated sky changes, so compare each
+                // signal with the fading trail instead of requiring equal RGB.
+                match.tick += Battle.TrailPeriod;
+                float wrapped = Red();
                 match.tick += 180;
                 float after = Red();
                 match.tick += 300;
                 float expired = Red();
-                Debug.Log($"TideChecks: GPU storm red at radius 1.26 {fresh:F2}, +3s {after:F2}, +8s {expired:F2}");
+                Debug.Log($"TideChecks: GPU storm red at radius 1.26 {fresh:F2}, rollover {wrapped:F2}, +3s {after:F2}, +8s {expired:F2}");
                 Require(after > expired + 6 && fresh > after && expired > 18 && expired < 55, "Field trail persistence/fade");
+                Require(wrapped > after && wrapped > expired + 6, "GPU lost fresh storm after trail timestamp rollover");
             }
             finally
             {

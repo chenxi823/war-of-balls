@@ -9,6 +9,13 @@ namespace Tide
             (Battle.LightsPerLevel * 3 / 4).ToString(), Battle.LightsPerLevel.ToString()
         };
 
+        private static string MeterNumber(int n)
+        {
+            if (n >= 1000000000) return n / 1000000000 + "B";
+            if (n >= 1000000) return n / 1000000 + "M";
+            return n >= 10000 ? n / 1000 + "K" : n.ToString();
+        }
+
         private void DrawLightMeters()
         {
             const float width = ArenaView.MeterWidth, length = 181f;
@@ -26,7 +33,8 @@ namespace Tide
                 bool eliminated = !b.alive && !b.Reviving;
                 Color tint = eliminated ? new Color(.35f,.44f,.54f) : SideColors[team];
                 float pulse = Mathf.Clamp01(1 - (_battle.time - b.lastLevelTime) / (.95f * BasePace));
-                float fill = length * b.lights / Battle.LightsPerLevel;
+                int needed = b.rules?.lightsNeeded ?? Battle.LightsPerLevel;
+                float fill = length * Mathf.Min(b.lights, needed) / needed;
                 float tip = start + dir * fill;
                 Box(new Rect(x, top ? 0 : RefH / 2, width, RefH / 2), dark);
                 Box(new Rect(x,top ? 0 : RefH/2,width,.55f),Fade(Mist,.33f));
@@ -51,19 +59,25 @@ namespace Tide
                     Box(new Rect(x+3, tip-.4f, width-6, .8f), Pearl);
                     Spark(cx,tip,12,Fade(tint,.72f));
                 }
-                for (int i=0; i<=20; ++i)
+                for (int i=1; i<20; ++i)
                 {
+                    if (i % 5 == 0) continue;
                     float h = start + dir * length * (i / 20f);
-                    if (i % 5 != 0)
-                    {
-                        Box(new Rect(x+3.5f,h,2.5f,.5f),Fade(Pearl,.3f));
-                        Box(new Rect(x+width-6,h,2.5f,.5f),Fade(Pearl,.3f));
-                        continue;
-                    }
+                    Box(new Rect(x+3.5f,h,2.5f,.5f),Fade(Pearl,.3f));
+                    Box(new Rect(x+width-6,h,2.5f,.5f),Fade(Pearl,.3f));
+                }
+                // Tiny lab thresholds need fewer labels. Position each one
+                // at the charge it represents, even for uneven quarters.
+                int sections = Mathf.Min(4, needed);
+                for (int i=0; i<=sections; ++i)
+                {
+                    int count = (int)((long)needed * i / sections);
+                    float h = start + dir * length * (count / (float)needed);
                     h = Mathf.Clamp(h,y+5.5f,y+length-5.5f);
                     var r = new Rect(x,h-5,width,10);
-                    Word(new Rect(x,r.y+.6f,width,10),LightMarks[i/5],6.7f,dark,true);
-                    Word(r,LightMarks[i/5],6.7f,Color.Lerp(Mist,Color.white,.35f),true);
+                    string mark = needed == Battle.LightsPerLevel ? LightMarks[i] : MeterNumber(count);
+                    Word(new Rect(x,r.y+.6f,width,10),mark,6.7f,dark,true);
+                    Word(r,mark,6.7f,Color.Lerp(Mist,Color.white,.35f),true);
                 }
 
                 // Keep the level and count next to the corresponding core.
@@ -71,12 +85,13 @@ namespace Tide
                 float radius = 11.5f + 2f*pulse;
                 Box(new Rect(cx-radius,gemY-radius,2*radius,2*radius),Fade(Color.white,eliminated ? .32f : 1),_gems[team]);
                 if (pulse > 0) Spark(cx,gemY,24,Fade(tint,pulse));
-                string level = (1+b.bonus).ToString();
+                string level = MeterNumber(1+b.bonus);
                 Word(new Rect(x,gemY-6,width,13),level,8.8f,Color.black,true);
                 Word(new Rect(x,gemY-6.6f,width,13),level,8.8f,Pearl,true);
-                Word(new Rect(x,edge+dir*28-6,width,12),b.lights.ToString(),8f,Color.Lerp(tint,Pearl,.6f),true);
+                Word(new Rect(x,edge+dir*28-6,width,12),MeterNumber(b.lights),8f,Color.Lerp(tint,Pearl,.6f),true);
                 // Count only absorbed lights. Round down so 5999/6000 never reads 100%.
-                string progress = b.Reviving ? "复活" : eliminated ? "出局" : pulse > 0 ? "+1" : $"{b.lights * 100 / Battle.LightsPerLevel}%";
+                string progress = b.rules?.alliance < 0 ? "关闭" : b.Reviving ? "复活" :
+                    eliminated ? "出局" : pulse > 0 ? "+1" : $"{(long)b.lights * 100 / needed}%";
                 Word(new Rect(x,edge+dir*229-6,width,12),progress,pulse > 0 ? 10f : 8.6f,Color.Lerp(tint,Pearl,.27f),true);
                 if (b.Reviving) DrawReviveTimer(b, tint);
             }
@@ -118,7 +133,13 @@ namespace Tide
                 float y = 21 - 8 * Mathf.SmoothStep(0,1,age / 1.6f);
                 float a = Mathf.Clamp01((1.6f-age)*2.2f);
                 Box(new Rect(x-18,y-10,20,20), Fade(Color.white,a), _gems[b.team]);
-                Word(new Rect(x+1,y-8,16,16),"+1",11,Fade(SideColors[b.team],a),true);
+                string award = b.rules?.reward switch {
+                    0 => b.lastMarbleAward > 0 ? "+" + b.lastMarbleAward :
+                         b.rules.levelBalls == 0 ? "升级" : "已满",
+                    1 => "护盾", 2 => "弹药", 3 => "倍率", 4 => "技能", _ => "+1"
+                };
+                Word(new Rect(x+1,y-8,award == "+1" ? 16 : 28,16),award,
+                    award.Length > 3 ? 9 : 11,Fade(SideColors[b.team],a),true);
             }
             GUI.color = Color.white;
         }

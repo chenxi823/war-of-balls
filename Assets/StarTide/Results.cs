@@ -3,7 +3,7 @@ using UnityEngine;
 
 namespace Tide
 {
-    public sealed class Results : IDisposable
+    public sealed partial class Results : IDisposable
     {
         private const float ArtW = 852f;
         private const float ArtH = 480f;
@@ -56,6 +56,8 @@ namespace Tide
         private float _cachedTime = -1f;
         private int _cachedWinner = -99;
         private int _winnerIdx;
+        private string _victory;
+        private readonly bool[] _winners=new bool[4], _absent=new bool[4];
         private float _endTime;
         private readonly double[] _teamTotal = new double[4];
         private readonly double[] _teamOffense = new double[4];
@@ -224,7 +226,7 @@ namespace Tide
             GUI.DrawTexture(new Rect(cx - crownSize * 0.5f, cy - crownSize * 0.50f, crownSize, crownSize), _crownTex);
 
             // Subtle title and live match headline below bubble.
-            DrawText(baseM, cx, 304f, 460f, 34f, TeamNames[w] + "胜出", 26f, new Color(light.r, light.g, light.b, alpha), _styleCenter, true);
+            DrawText(baseM, cx, 304f, 460f, 34f, _victory, 26f, new Color(light.r, light.g, light.b, alpha), _styleCenter, true);
             DrawText(baseM, cx, 334f, 560f, 20f, _strIntroSub, 10.5f, WithAlpha(TextMuted, alpha), _styleCenter, false);
 
             // Standings, ordered by time of elimination.
@@ -251,6 +253,7 @@ namespace Tide
                 GUI.DrawTexture(new Rect(x + 9f, stripY + 9f, 20f, 20f), _bubbleTex[t]);
 
                 DrawText(baseM, x + 34f, stripY + 19f, 56f, 18f, _strRankLine[k], 11f, WithAlpha(tl, alpha), _styleLeft, false);
+                if (_absent[t]) continue;
                 DrawText(baseM, x + 86f, stripY + 12f, 32f, 14f, "总兑现", 8.8f, WithAlpha(TextMuted, alpha), _styleLeft, false);
                 DrawText(baseM, x + 86f, stripY + 27f, 32f, 14f, "生存", 8.8f, WithAlpha(TextMuted, alpha), _styleLeft, false);
                 DrawText(baseM, x + cardW - 9f, stripY + 12f, 49f, 16f, _strTotal[t], 10f, WithAlpha(TextPrimary, alpha), _styleRight, false);
@@ -275,12 +278,17 @@ namespace Tide
                 float cx = 114f + 208f * t;
                 Color main = TeamMain[t];
                 Color light = TeamLight[t];
-                bool isWin = (t == _winnerIdx);
+                bool isWin = _winners[t];
 
                 // Faction orb + name header.
                 GUI.color = new Color(1f, 1f, 1f, alpha);
                 GUI.DrawTexture(new Rect(cx - (isWin ? 37f : 30f), 79f, 24f, 24f), _bubbleTex[t]);
                 DrawText(baseM, cx + 12f, 91f, 62f, 22f, isWin ? TeamNames[t] + " 胜" : TeamNames[t], 12.2f, WithAlpha(light, alpha), _styleCenter, false);
+                if (_absent[t])
+                {
+                    DrawText(baseM, cx, RadarY, 130f, 24f, "未参战", 13f, WithAlpha(TextMuted, alpha), _styleCenter, false);
+                    continue;
+                }
 
                 // Radar grid & filled polygon (drawn via GL in current GUI.matrix coordinates).
                 DrawRadar(cx, RadarY, RadarR, t, alpha);
@@ -420,12 +428,17 @@ namespace Tide
                 float right = cx + HalfCol;
                 Color main = TeamMain[t];
                 Color light = TeamLight[t];
-                bool isWin = (t == _winnerIdx);
+                bool isWin = _winners[t];
 
                 // Faction orb + name + total.
                 GUI.color = new Color(1f, 1f, 1f, alpha);
                 GUI.DrawTexture(new Rect(cx - (isWin ? 35f : 28f), 76f, 22f, 22f), _bubbleTex[t]);
                 DrawText(baseM, cx + 11f, 87f, 58f, 20f, isWin ? TeamNames[t] + " 胜" : TeamNames[t], 11.4f, WithAlpha(light, alpha), _styleCenter, false);
+                if (_absent[t])
+                {
+                    DrawText(baseM, cx, 246f, ColW, 24f, "未参战", 13f, WithAlpha(TextMuted, alpha), _styleCenter, false);
+                    continue;
+                }
 
                 DrawText(baseM, cx, 118f, ColW, 28f, _strTotal[t], 22f, WithAlpha(light, alpha), _styleCenter, false);
                 DrawText(baseM, cx, 140f, ColW, 16f, _strGlobalShare[t], 9.4f, WithAlpha(TextPrimary, alpha), _styleCenter, false);
@@ -490,6 +503,7 @@ namespace Tide
             {
                 BaseState b = battle.bases[t];
                 double sum = 0.0;
+                double off = 0.0;
                 int topSkill = 0;
                 double topVal = -1.0;
                 if (b != null && b.totals != null)
@@ -500,6 +514,7 @@ namespace Tide
                         double v = b.totals[s];
                         if (double.IsNaN(v) || double.IsInfinity(v) || v < 0.0) v = 0.0;
                         sum += v;
+                        if (s != (int)Skill.Shield) off += v;
                         if (v > topVal) { topVal = v; topSkill = s; }
                     }
                 }
@@ -508,12 +523,12 @@ namespace Tide
                 _grandTotal += sum;
 
                 double shSkill = (b != null && b.totals != null && b.totals.Length > 2) ? SafePos(b.totals[2]) : 0.0;
-                double off = Math.Max(0.0, sum - shSkill);
                 double surv = (b != null && !b.alive && b.deathTime > 0f) ? b.deathTime : _endTime;
-                double bon = b != null ? Math.Max(0, b.bonus) : 0;
+                double bon = b?.awardedMarbles ?? 0;
 
                 _teamOffense[t] = off;
-                _teamSurvive[t] = surv;
+                _absent[t]=battle.lab!=null && battle.lab.teams[t].alliance<0;
+                _teamSurvive[t] = _absent[t] ? 0 : surv;
 
                 if (sum > maxTotal) maxTotal = sum;
                 if (bon > maxBonus) maxBonus = bon;
@@ -523,6 +538,16 @@ namespace Tide
             }
 
             _winnerIdx = battle.winner;
+            string names="";
+            double winningAmount=0;
+            for (int t=0;t<4;t++)
+            {
+                _winners[t]=battle.Allied(t,_winnerIdx);
+                if (!_winners[t]) continue;
+                names+=(names.Length==0?"":"、")+TeamNames[t];
+                winningAmount+=_teamTotal[t];
+            }
+            _victory=names+"胜出";
 
             // Use the match winner, then the latest elimination first.
             for (int i = 0; i < 4; i++) _rankOrder[i] = i;
@@ -544,12 +569,13 @@ namespace Tide
                 BaseState b = battle.bases[t];
                 double sum = _teamTotal[t];
                 double gPct = _grandTotal > 0.0 ? (sum / _grandTotal) * 100.0 : 0.0;
-                int bon = b != null ? Math.Max(0, b.bonus) : 0;
+                int bon = b?.awardedMarbles ?? 0;
                 int brk = b != null ? Math.Max(0, b.breaks) : 0;
                 double shSkill = (b != null && b.totals != null && b.totals.Length > 2) ? SafePos(b.totals[2]) : 0.0;
 
                 _strTotal[t] = FormatCompact(sum);
-                _strGlobalShare[t] = gPct.ToString("0.00") + "%";
+                _strGlobalShare[t] = battle.lab != null && sum > 0 && gPct < .005
+                    ? "<0.01%" : gPct.ToString("0.00") + "%";
                 _strBonus[t] = bon.ToString();
                 _strBreaks[t] = brk.ToString();
                 _strShieldSkill[t] = FormatCompact(shSkill);
@@ -563,7 +589,8 @@ namespace Tide
                     double frac = sum > 0.0 ? sv / sum : 0.0;
                     _skillFrac[t, s] = (float)frac;
                     _strSkillVal[t, s] = FormatCompact(sv);
-                    _strSkillPct[t, s] = (frac * 100.0).ToString("0.0") + "%";
+                    _strSkillPct[t, s] = battle.lab != null && sv > 0 && frac < .0005
+                        ? "<0.1%" : (frac * 100.0).ToString("0.0") + "%";
                 }
 
                 // Normalized radar polygon radii (0.14 minimum so polygon stays legible even at 0).
@@ -576,15 +603,19 @@ namespace Tide
 
             for (int k = 0; k < 4; k++)
             {
-                _strRankLine[k] = (k + 1) + ". " + TeamNames[_rankOrder[k]];
+                int team=_rankOrder[k];
+                _strRankLine[k] = _absent[team] ? "未参战" :
+                    (_winners[team]?1:k+1) + ". " + TeamNames[team];
             }
 
-            _strIntroSub = "对局时长 " + FormatClock(_endTime) + "  ·  胜方总兑现 " + _strTotal[_winnerIdx];
+            _strIntroSub = "对局时长 " + FormatClock(_endTime) + "  ·  胜方总兑现 " + FormatCompact(winningAmount);
         }
 
         private double RankKey(Battle battle, int t)
         {
             if (t == _winnerIdx) return 1e9;
+            if (_winners[t]) return 1e8;
+            if (_absent[t]) return -1;
             BaseState b = battle.bases[t];
             if (b == null) return 0.0;
             return b.deathTime;
@@ -604,9 +635,10 @@ namespace Tide
             return m.ToString("00") + ":" + s.ToString("00");
         }
 
-        private static string FormatCompact(double value)
+        private string FormatCompact(double value)
         {
             if (value <= 0.0 || double.IsNaN(value) || double.IsInfinity(value)) return "0";
+            if (value >= 1e12 || (value < 1 && _cachedBattle.lab != null)) return LabRules.Format(value);
             if (value < 1000.0) return Math.Round(value).ToString("0");
             if (value < 1000000.0)
             {

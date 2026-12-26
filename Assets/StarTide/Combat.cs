@@ -14,7 +14,9 @@ namespace Tide
         const double OverrunRatio = 50;
         const float ArcBend = .94f, StormRadius = .00222f;
         internal const float SnipeRadius = .00116f;
-        readonly Stack<Shot[]> _stormPool = new Stack<Shot[]>(), _swarmPool = new Stack<Shot[]>();
+        // Each team can have its own group size. Reuse exact-length groups
+        // without retaining every size ever selected by a changing ruleset.
+        readonly List<Shot[]> _pelletPool = new List<Shot[]>(16);
         readonly List<Shot> _moving = new List<Shot>(1024);
 
         // A fixed radius increment per doubling, with room for 1B -> 2B.
@@ -26,6 +28,8 @@ namespace Tide
 
         static readonly Vector2[] Rays = MakeRays(SwarmCount);
         static readonly Vector2[] StormRays = MakeRays(360);
+        static Vector2[] PelletDirections(int count) =>
+            count == SwarmCount ? Rays : count == StormRays.Length ? StormRays : MakeRays(count);
 
         static Vector2[] MakeRays(int count)
         {
@@ -42,7 +46,7 @@ namespace Tide
         // Its original distance to the gathering point fixes its orbit after launch.
         internal static Vector2 SnipePoint(Shot s, BaseState b, int i)
         {
-            Vector2 ray = Rays[i];
+            Vector2 ray = (s.rays ?? Rays)[i];
             if (s.Charging)
             {
                 float progress = Mathf.Clamp01(1f + s.age / s.ChargeDuration);
@@ -69,21 +73,29 @@ namespace Tide
             return s.p + amplitude * (normal * Mathf.Cos(phase) + s.dir * (depth * Mathf.Sin(phase)));
         }
 
-        Shot[] MakePellets(int team, Skill skill, float radius, double hp)
+        Shot[] MakePellets(int team, Skill skill, float radius, double hp, int count, Vector2[] rays)
         {
             bool storm = skill == Skill.Storm;
-            var pool = storm ? _stormPool : _swarmPool;
-            var group = pool.Count > 0 ? pool.Pop() : new Shot[storm ? 2 * StormRays.Length : SwarmCount];
+            Shot[] group = null;
+            for (int i = _pelletPool.Count - 1; i >= 0; --i)
+            {
+                if (_pelletPool[i].Length != count) continue;
+                group = _pelletPool[i];
+                _pelletPool.RemoveAt(i);
+                break;
+            }
+            group ??= new Shot[count];
             for (int i = 0; i < group.Length; ++i)
             {
                 Shot particle = group[i] ?? (group[i] = new Shot());
                 particle.opening = particle.scattered = particle.assembling = false;
+                particle.pullOffset = Vector2.zero;
                 particle.bounces = particle.mirror = 0;
                 particle.team = team;
                 particle.skill = skill;
                 particle.radius = radius;
                 particle.energy = hp / group.Length;
-                particle.p = bases[team].p + (storm ? StormRays[i/2] : Rays[i]) * bases[team].MuzzleRadius;
+                particle.p = bases[team].p + rays[storm ? i/2 : i] * bases[team].MuzzleRadius;
             }
             return group;
         }
@@ -130,8 +142,18 @@ namespace Tide
                 }
                 // Apply only this step's relative change. Never refund energy
                 // already spent on tiles or intercepted rounds.
-                if (s.age > SnipeDiagonalTime)
-                    retention = SnipePower(s.age) / SnipePower(previousAge);
+                if (lab == null)
+                {
+                    if (s.age > SnipeDiagonalTime)
+                        retention = SnipePower(s.age) / SnipePower(previousAge);
+                }
+                else if (lab.teams[s.team].snipeDecay)
+                {
+                    // Stretch the original full-power third and decay together.
+                    float scale = SnipeLife / s.maxAge;
+                    double prior = SnipePower(previousAge * scale);
+                    retention = prior > 0 ? SnipePower(s.age * scale) / prior : 0;
+                }
                 s.p += s.dir * (s.speed * dt);
                 if (BounceWalls(s))
                 {
@@ -156,20 +178,28 @@ namespace Tide
             w.life = Mathf.Max(0, 1 - (float)(w.elapsed / w.dur));
             w.radius = Mathf.Lerp(w.startR, w.endR, 1 - w.life);
             if (w.members == null) return; // non-damaging victory pulse
-            float angle = (w.radius - w.startR) * ArcBend;
-            float x = w.radius * Mathf.Cos(angle), y = w.radius * Mathf.Sin(angle);
-            // Adjacent one-degree rays tile the expanding circumference. Only
-            // the capture footprint widens. The head and its thread stay fine.
-            float pitch = w.radius * ArcBend;
-            float width = Mathf.Max(StormRadius, w.radius * Mathf.PI / 360f / Mathf.Sqrt(1 + pitch*pitch) + .00015f);
-            for (int i = 0; i < StormRays.Length; ++i)
+            float angle = (w.radius - w.startR) * w.curve;
+            float pitch = w.radius * Mathf.Abs(w.curve);
+            // Beyond the regular arena, bound the tangential speed of a
+            // long-lived spiral so it still sweeps a short path each tick.
+            if (pitch > 4f)
             {
-                Shot left = w.members[i*2], right = w.members[i*2 + 1];
-                if (left.energy <= 0 && right.energy <= 0) continue;
-                Vector2 ray = StormRays[i];
+                angle = Mathf.Sign(w.curve) * (4f + 4f * Mathf.Log(pitch / 4f) - w.startR * Mathf.Abs(w.curve));
+                pitch = 4f;
+            }
+            float x = w.radius * Mathf.Cos(angle), y = w.radius * Mathf.Sin(angle);
+            // Widen the capture footprint between rays. Very sparse lab
+            // storms keep narrow, separated paths instead of filling the map.
+            float width = Mathf.Max(StormRadius, w.radius * Mathf.PI / w.rays.Length / Mathf.Sqrt(1 + pitch*pitch) + .00015f);
+            if (lab != null) width = Mathf.Min(width, .009f);
+            for (int i = 0; i < w.rays.Length; ++i)
+            {
+                Shot left = w.members[i*2], right = i*2 + 1 < w.members.Length ? w.members[i*2 + 1] : null;
+                if (left.energy <= 0 && (right == null || right.energy <= 0)) continue;
+                Vector2 ray = w.rays[i];
                 Vector2 center = w.p + ray * x, side = new Vector2(-ray.y*y, ray.x*y);
                 if (left.energy > 0) MoveArc(left, center + side, width);
-                if (right.energy > 0) MoveArc(right, center - side, width);
+                if (right != null && right.energy > 0) MoveArc(right, center - side, width);
             }
         }
 
@@ -199,7 +229,7 @@ namespace Tide
                 footprint += 1f/GridSize;
                 ++s.bounces;
                 s.mirror = mirror;
-                s.energy *= PelletRetention;
+                RetainOnBounce(s);
             }
             Move(s, end, footprint);
         }
@@ -229,6 +259,7 @@ namespace Tide
                 }
             }
             foreach (Wave w in waves) MoveFront(w, dt);
+            if (lab != null) PullProjectiles(dt);
             ResolveContacts();
 
             foreach (var s in _moving)
@@ -241,14 +272,17 @@ namespace Tide
                     {
                         ++s.bounces;
                         if (s.skill == Skill.Orb)
+                        {
                             effects?.Impact(BattleEffects.Kind.Rebound, tick, s.team, s.p, s.dir, 1.6f);
+                            if (lab != null) TrySplitOrb(s);
+                        }
                         if (s.skill == Skill.Gun)
                         {
-                            s.energy *= PelletRetention;
-                            if (s.energy < GunCellHp) s.energy = 0;
+                            RetainOnBounce(s);
+                            if (s.energy < (lab?.teams[s.team].gunTileCost ?? GunCellHp)) s.energy = 0;
                         }
                     }
-                    if (s.skill == Skill.Orb) s.radius = OrbRadius(s.energy);
+                    if (s.skill == Skill.Orb) s.radius = OrbRadiusFor(s.team, s.energy);
                 }
             }
             for (int i = shots.Count-1; i >= 0; --i)
@@ -257,7 +291,12 @@ namespace Tide
                 if (shot.members != null && (!shot.opening || shot.scattered)) shot.energy = SumPellets(shot.members);
                 if (shot.energy > 0 && shot.age < shot.maxAge)
                     continue;
-                if (shot.members != null) { _swarmPool.Push(shot.members); shot.members = null; }
+                if (shot.members != null) { RecyclePellets(shot.members); shot.members = null; }
+                if (lab != null)
+                {
+                    if (shot.skill == Skill.Gun) _labGuns[shot.team]--;
+                    if (shot.skill == Skill.Orb) _labOrbs[shot.team]--;
+                }
                 SwapPop(shots, _shotPool, i);
             }
             for (int i = waves.Count-1; i >= 0; --i)
@@ -265,7 +304,7 @@ namespace Tide
                 var w = waves[i];
                 if (w.members != null) w.energy = SumPellets(w.members);
                 if (w.life > 0 && (w.members == null || w.energy > 0)) continue;
-                if (w.members != null) { _stormPool.Push(w.members); w.members = null; }
+                if (w.members != null) { RecyclePellets(w.members); w.members = null; }
                 SwapPop(waves, _wavePool, i);
             }
         }
@@ -295,6 +334,7 @@ namespace Tide
 
         void FindInterceptors(Shot s, bool add)
         {
+            int first = _contacts.Count;
             int x0 = Bucket(Math.Min(s.from.x, s.to.x) - s.radius);
             int x1 = Bucket(Math.Max(s.from.x, s.to.x) + s.radius);
             int y0 = Bucket(Math.Min(s.from.y, s.to.y) - s.radius);
@@ -311,7 +351,7 @@ namespace Tide
                     {
                         if (other.query == _query) continue;
                         other.query = _query;
-                        if (s.team == other.team && (s.skill != Skill.Orb || other.skill != Skill.Orb)) continue;
+                        if (Allied(s.team, other.team) && (s.skill != Skill.Orb || other.skill != Skill.Orb)) continue;
                         FindContact(s, other, null);
                     }
                 }
@@ -319,6 +359,21 @@ namespace Tide
                 if (list == null) list = _buckets[i] = new List<Shot>();
                 if (list.Count == 0) _used.Add(i);
                 list.Add(s);
+            }
+            // At extreme fire rates thousands of perfectly parallel rounds
+            // can overlap a whole sniper swarm. Keep the earliest encounters
+            // per expendable round, without dropping any base or orb duels.
+            const int maxCandidates = 32;
+            if (lab != null && !add && _contacts.Count - first > maxCandidates)
+            {
+                _contacts.Sort(first, _contacts.Count - first, null);
+                _contacts.RemoveRange(first + maxCandidates, _contacts.Count - first - maxCandidates);
+                for (int i = first; i < _contacts.Count; ++i)
+                {
+                    var hit = _contacts[i];
+                    hit.order = i;
+                    _contacts[i] = hit;
+                }
             }
         }
 
@@ -355,7 +410,7 @@ namespace Tide
                 if (s.assembling) continue;
                 foreach (BaseState b in bases)
                     if (b.alive && b.hp > 0 &&
-                        (b.team != s.team || (s.skill == Skill.Orb && b.shield > 0)))
+                        (!Allied(b.team, s.team) || (s.skill == Skill.Orb && b.shield > 0)))
                         FindContact(s, null, b);
             }
             if (_used.Count > 0)
@@ -387,7 +442,8 @@ namespace Tide
 
         void HitBase(Shot s, BaseState target)
         {
-            if (s.team != target.team)
+            bool friendly = Allied(s.team, target.team);
+            if (!friendly)
             {
                 Vector2 normal = Norm(s.p - target.p, -target.dir);
                 effects?.Impact(BattleEffects.Kind.Contact, tick, target.team,
@@ -395,13 +451,13 @@ namespace Tide
             }
             if (target.shield <= 0)
             {
-                if (s.team != target.team) ApplyHit(target, s.energy);
+                if (!friendly) ApplyHit(target, s.energy, s.team);
                 if (s.skill != Skill.Orb) s.energy = 0;
                 return;
             }
             if (s.skill != Skill.Orb)
             {
-                ApplyHit(target, s.energy);
+                if (!friendly) ApplyHit(target, s.energy, s.team);
                 s.energy = 0;
                 return;
             }
@@ -411,20 +467,34 @@ namespace Tide
             if (Vector2.Dot(s.dir, n) >= 0) return;
             s.dir = Vector2.Reflect(s.dir, n);
             ++s.bounces;
-            if (s.team == target.team) return;
-            double loss = OrbExchange(s.energy, target.shield);
+            if (friendly) return;
+            double loss = CollisionLoss(s.team, s.energy, target.shield);
             s.energy -= loss;
-            ApplyHit(target, loss);
+            ApplyHit(target, loss, s.team);
+            if (lab != null && target.shield <= 0) TrySplitOrb(s);
         }
 
         void HitOrbs(Shot a, Shot b)
         {
             Vector2 n = Norm(a.p - b.p, -a.dir);
-            if (a.team != b.team && Math.Max(a.energy,b.energy) >= OverrunRatio * Math.Min(a.energy,b.energy))
+            bool friendly = Allied(a.team, b.team);
+            Shot big = a.energy >= b.energy ? a : b;
+            Shot small = big == a ? b : a;
+            if (lab != null && a.team == b.team && lab.teams[a.team].orbMerge &&
+                a.age >= a.splitReady && b.age >= b.splitReady)
             {
-                double absorbed = Math.Min(a.energy,b.energy);
-                a.energy -= absorbed;
-                b.energy -= absorbed;
+                GrowOrb(big, small.energy);
+                small.energy = 0;
+                Spark(a.p - n * a.radius);
+                return;
+            }
+            double threshold = lab == null ? OverrunRatio : lab.teams[big.team].overrun;
+            if (!friendly && big.energy >= threshold * small.energy)
+            {
+                float absorb = lab?.teams[big.team].absorb ?? 0;
+                if (absorb > 0) GrowOrb(big, small.energy * absorb);
+                else big.energy -= small.energy;
+                small.energy = 0;
                 Spark(a.p - n * a.radius);
                 return;
             }
@@ -440,9 +510,10 @@ namespace Tide
             a.dir = Norm(va, n); b.dir = Norm(vb, -n);
             a.speed = va.magnitude; b.speed = vb.magnitude;
             ++a.bounces; ++b.bounces;
-            if (a.team == b.team) return;
-            double loss = OrbExchange(a.energy, b.energy);
-            a.energy -= loss; b.energy -= loss;
+            if (friendly) return;
+            double lossA = CollisionLoss(a.team, a.energy, b.energy);
+            double lossB = CollisionLoss(b.team, a.energy, b.energy);
+            a.energy -= lossA; b.energy -= lossB;
             Spark(a.p - n * a.radius);
         }
 
@@ -458,7 +529,14 @@ namespace Tide
                 a.energy = b.energy = 0;
                 return;
             }
-            b.energy = Math.Max(0, b.energy - a.energy);
+            if (lab != null && b.skill == Skill.Orb && lab.teams[b.team].drain > 0)
+                GrowOrb(b, a.energy * lab.teams[b.team].drain);
+            else if (lab != null && b.skill == Skill.Snipe)
+            {
+                float pierce = lab.teams[b.team].pierce;
+                b.energy = pierce > 0 ? Math.Max(0, b.energy - a.energy / pierce) : 0;
+            }
+            else b.energy = Math.Max(0, b.energy - a.energy);
             a.energy = 0;
         }
 

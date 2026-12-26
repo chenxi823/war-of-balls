@@ -37,6 +37,8 @@ namespace Tide
 
         private IEnumerator Start()
         {
+            if (int.TryParse(Option("-qaFps",""), out int fps))
+                Application.targetFrameRate=Mathf.Clamp(fps,6,120);
             var dir = Path.GetFullPath("Captures");
             Directory.CreateDirectory(dir);
             var prefix = Path.GetFileName(Option("-qaTag", "player"));
@@ -63,6 +65,16 @@ namespace Tide
             if (probe) StartCoroutine(TideGame.ControlProbe());
             bool menus = Array.IndexOf(Environment.GetCommandLineArgs(), "-menuProbe") >= 0;
             if (menus) StartCoroutine(TideGame.MenuProbe());
+            bool lab = Array.IndexOf(Environment.GetCommandLineArgs(), "-labProbe") >= 0;
+            if (lab) StartCoroutine(TideGame.LabProbe());
+            bool labStress = Array.IndexOf(Environment.GetCommandLineArgs(), "-labStress") >= 0;
+            if (labStress) StartCoroutine(TideGame.LabStress());
+            bool duel = Array.IndexOf(Environment.GetCommandLineArgs(), "-duelProbe") >= 0;
+            if (duel) StartCoroutine(TideGame.DuelProbe());
+            bool cycles = int.TryParse(Option("-cycleProbe","0"),out int rounds) && rounds>0;
+            if (cycles) StartCoroutine(TideGame.CycleProbe(rounds));
+            bool boss = Array.IndexOf(Environment.GetCommandLineArgs(), "-bossProbe") >= 0;
+            if (boss) StartCoroutine(TideGame.BossProbe());
             bool music = Array.IndexOf(Environment.GetCommandLineArgs(), "-musicProbe") >= 0;
             if (music) StartCoroutine(TideGame.MusicProbe());
             bool effects = Array.IndexOf(Environment.GetCommandLineArgs(), "-effectsProbe") >= 0;
@@ -108,7 +120,7 @@ namespace Tide
                 }
                 if (elapsed < duration) continue;
                 if (n != shots.Length) Fail("Missing screenshots");
-                if ((probe || menus || music || effects) && !controlsComplete) Fail("Control probe did not finish");
+                if ((probe || menus || music || effects || lab || labStress || boss || duel || cycles) && !controlsComplete) Fail("Control probe did not finish");
                 Application.Quit(failed ? 1 : 0);
                 yield break;
             }
@@ -298,6 +310,95 @@ namespace Tide
                 PlayCheck.Fail($"Pin field washed out ({white}/{slate} white samples)");
         }
 
+        internal static IEnumerator LabStress()
+        {
+            var g=_instance;
+            var rules=LabPresets.Make(7);
+            rules.lightStart=0;
+            rules.lightRate=3000;
+            foreach (var t in rules.teams)
+            {
+                t.start=t.shield=t.ammo=LabRules.Maximum;
+                t.balls=128;
+                t.interval=0;
+                t.allSkills=t.independent=true;
+                t.repeats=32;
+                t.delayMin=t.delayMax=t.charge=0;
+                t.stormCount=1440;
+                t.snipeCount=240;
+                t.revives=-1;
+                t.gunRate=1000;
+                t.barrels=7;
+                t.orbSplit=1;
+            }
+            g._labSession=rules;
+            g.StartSession(37,0);
+            yield return new WaitForSecondsRealtime(1f);
+            for(int team=0;team<4;team++)
+                for(int skill=0;skill<5;skill++)
+                    g._battle.Redeem(team,(Skill)skill,1e100,default,false);
+            int tick=g._battle.tick;
+            yield return new WaitForSecondsRealtime(4);
+            if (g._battle.tick<=tick || g._table.balls.Count>64) PlayCheck.Fail("Stress simulation stalled");
+            Debug.Log($"QA lab stress tick={g._battle.tick} shots={g._battle.shots.Count} lights={g._battle.lightPoints.Count}");
+            g.TogglePause();
+            g.SelectRow(4);
+            g.ConfirmRow();
+            if (!g.ShowingResults) PlayCheck.Fail("Stress settlement failed");
+            PlayCheck.controlsComplete=true;
+        }
+
+        internal static IEnumerator LabProbe()
+        {
+            var g=_instance;
+            var wait=new WaitForSecondsRealtime(1.8f);
+            yield return wait;
+            g.SelectRow(2);
+            g.ConfirmRow();
+            if (g._page!=Page.Lab) PlayCheck.Fail("Lab entry");
+            yield return wait;
+            g.ChangeDraft(LabPresets.Make(0),LabPresets.Names[0]);
+            g.LabGroup(1);
+            yield return wait;
+            g.LabGroup(13);
+            g._labTeam=2;
+            g.SetLabValue(LabOption.Named["alliance"],1);
+            g.BeginLabInput(LabOption.Named["start"]);
+            g.AppendLabText("1T\r");
+            if (!g.CommitLabInput() || g._labDraft.teams[2].start!=1e12 || g._labDraft.teams[1].start!=16)
+                PlayCheck.Fail("Lab team override");
+            yield return wait;
+            g.LabGroup(9);
+            yield return wait;
+            g.LabGroup(Archive);
+            yield return wait;
+            g._labDraft.chaos=2;
+            g._labPilot=2;
+            g.LabStart();
+            yield return wait;
+            if (g._battle?.lab==null || !g._battle.Allied(1,2) || g._battle.commander!=2 || !g._table.InLab)
+                PlayCheck.Fail("Lab session");
+            yield return wait;
+            if (g._chaosMessage==null) PlayCheck.Fail("Lab chaos");
+            g.TogglePause();
+            yield return wait;
+            g.SelectRow(4);
+            g.ConfirmRow();
+            if (!g.ShowingResults) PlayCheck.Fail("Lab settlement");
+            yield return wait;
+            g.StartSession(17,0);
+            if (g._battle.lab==null || g._battle.lab==g._labDraft || g._chaosMessage!=null)
+                PlayCheck.Fail("Lab replay");
+            g.ReturnHome();
+            g.SelectRow(1);
+            g.ConfirmRow();
+            yield return wait;
+            if (g._battle==null || g._battle.lab!=null || g._table.InLab || g._battle.commander!=-1)
+                PlayCheck.Fail("Lab rules leaked");
+            PlayCheck.controlsComplete=true;
+            Debug.Log("QA laboratory complete");
+        }
+
         internal static IEnumerator MenuProbe()
         {
             var g = _instance;
@@ -307,13 +408,13 @@ namespace Tide
             if (g._battle != null || g._page != Page.Title || !Screen.fullScreen ||
                 Screen.width != Screen.mainWindowDisplayInfo.width || Screen.height != Screen.mainWindowDisplayInfo.height)
                 PlayCheck.Fail("Expected native full-screen title before any battle");
-            Pick(3);
+            Pick(4);
             g.AdjustSetting(0, 1);
             yield return wait;
             if (Screen.fullScreen || g._page != Page.Settings) PlayCheck.Fail("Windowed settings");
             g.ToggleFullscreen();
             g.GoBack();
-            Pick(2);
+            Pick(3);
             yield return wait;
             if (!Screen.fullScreen || g._page != Page.Guide) PlayCheck.Fail("Fullscreen guide");
             g.GoBack();
@@ -321,11 +422,31 @@ namespace Tide
             yield return wait;
             Pick(2);
             yield return wait;
-            if (g._page != Page.Match || g._battle?.commander != 2) PlayCheck.Fail("Team start");
+            if (g._page != Page.Match || g._battle?.commander != 2)
+            {
+                PlayCheck.Fail("Team start");
+                yield break;
+            }
             MatchViewport(out float fit, out var origin);
+            // The synthetic click is on the red core, independently of the
+            // desktop pointer's last hover over the control strip.
+            int clickTick=g._battle.tick;
+            int hover=g._hoverBtn;
+            g._hoverBtn=-1;
             g.UpdateAim(origin + ArenaView.ToCanvas(g._battle.bases[0].p) * fit,true,false);
-            yield return new WaitForSecondsRealtime(.25f);
-            if (g._focusTarget != 0 || g._battle.bases[2].dir.y > -.99f) PlayCheck.Fail("Focus fire");
+            if (g._focusTarget!=0 || g._battle.aimPoint!=g._battle.bases[0].p)
+                PlayCheck.Fail("Red core did not lock on click");
+            // While charging, all barrels must face the nexus. Wait for
+            // the first free simulation step before checking their direction.
+            float deadline=Time.unscaledTime+3;
+            while (Time.unscaledTime<deadline && g._battle.shots.Exists(s=>s.opening && s.Charging))
+                yield return null;
+            int released=g._battle.tick;
+            while (Time.unscaledTime<deadline && g._battle.tick<=released) yield return null;
+            float aimY=g._battle.bases[2].dir.y;
+            Debug.Log($"QA focus click={clickTick} hover={hover} released={released} aimed={g._battle.tick} lock={g._focusTarget} y={aimY}");
+            if (g._battle.tick<=released || g._focusTarget!=0 || aimY>-.99f)
+                PlayCheck.Fail("Focus fire after opening charge");
             g.UpdateAim(Vector2.zero,false,true);
             if (g._focusTarget != -1 || g._battle.aimPoint.HasValue) PlayCheck.Fail("Release focus");
             g.TogglePause();

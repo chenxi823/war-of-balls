@@ -196,6 +196,7 @@ namespace Tide
 
             int maxSteps = Mathf.Max(8, Mathf.CeilToInt(rate * 6f));
             int steps = 0;
+            double budget = _labSession==null ? 0 : Time.realtimeSinceStartupAsDouble + .032;
             while (_simAcc >= BattleDt && steps < maxSteps)
             {
                 _simAcc -= BattleDt;
@@ -206,6 +207,13 @@ namespace Tide
                     _simAcc = 0f;
                     break;
                 }
+                // Leave time for pause and exit even with extreme laboratory
+                // populations. Slow the simulation instead of dropping ticks.
+                if (_labSession!=null && Time.realtimeSinceStartupAsDouble>=budget)
+                {
+                    _simAcc=Mathf.Min(_simAcc,BattleDt);
+                    break;
+                }
             }
         }
 
@@ -213,6 +221,7 @@ namespace Tide
         // deathrattles, before either live play or a seek checks for a winner.
         private void StepMatch(bool sampleParticles)
         {
+            if (_labSession!=null) StepChaos();
             _table.Step(TableDt);
             _table.Step(TableDt);
             _battle.Step(BattleDt);
@@ -268,7 +277,7 @@ namespace Tide
                     }
                 }
                 DrawFrontEnd(scale, offX, offY);
-                if (!_muted && _music > 0 && _sound != null)
+                if (!_muted && _music > 0 && _sound != null && _page != Page.Lab)
                     DrawNowPlaying(scale, offX, offY, _sound.Music.Title, _sound.Music.NoticeAge);
                 PlayCheck.draws++;
             }
@@ -320,18 +329,25 @@ namespace Tide
             _cachedSeconds = -1;
             _cachedSeed = int.MinValue;
 
-            _table = new PinTable(_seed);
-            _battle = new Battle(_seed) { commander = _player };
+            var rules = _labSession==null ? null : LabOption.Copy(_labSession);
+            _table = rules==null ? new PinTable(_seed) : new PinTable(_seed,rules);
+            _battle = rules==null ? new Battle(_seed) : new Battle(_seed,rules);
+            _battle.commander = _player;
+            if (rules!=null)
+            {
+                _battle.Transfer=_table.Transfer;
+                _table.GrowthFactor=_battle.GrowthFactor;
+                _chaosRandom=new System.Random(_seed ^ 0x532cfbb);
+                _chaosNext=rules.chaos;
+                _chaosMessage=null;
+            }
             _battle.BeginOpening();
             // Keep the baked textures and GPU buffers between rounds.
             if (_territory == null) _territory = new StarFluid();
             if (_arena == null) _arena = new ArenaView();
-            else _arena.Reset();
             if (_pinView == null) _pinView = new PinView(_font);
-            else _pinView.Reset();
             ApplyParticleLevel();
             if (_results == null) _results = new Results();
-            else _results.Reset();
 
             if (_sound != null)
             {
@@ -339,7 +355,7 @@ namespace Tide
             }
 
             _table.Landed = OnTableLanded;
-            _table.Redeem = OnTableRedeem;
+            _table.Redeem = _battle.Redeem;
             _table.Impact = OnTableImpact;
             _battle.Bonus = _table.Bonus;
             _battle.Killed = OnBattleKilled;
@@ -361,6 +377,7 @@ namespace Tide
                 _table.Landed = null;
                 _table.Redeem = null;
                 _table.Impact = null;
+                _table.GrowthFactor = null;
                 _table = null;
             }
 
@@ -372,8 +389,17 @@ namespace Tide
                 _battle.Killed = null;
                 _battle.SuspendForRevive = null;
                 _battle.ResumeAfterRevive = null;
+                _battle.Transfer = null;
                 _battle.effects = null;
                 _battle = null;
+
+                // Drop the last frame's references as soon as we leave.
+                // The menu can remain open indefinitely between matches.
+                _territory?.Reset();
+                _arena?.Reset();
+                _pinView?.Reset();
+                _results?.Reset();
+                _chaosMessage = null;
             }
         }
 
@@ -437,12 +463,6 @@ namespace Tide
             if (_fastForwarding) return;
             _pinView.Land(flight);
             _sound?.Land(flight);
-        }
-
-        private void OnTableRedeem(int team, Skill skill, double amount, Vector2 point, bool deathrattle)
-        {
-            if (!deathrattle && _battle.winner != -1) return;
-            _battle.Redeem(team, skill, amount, point, deathrattle);
         }
 
         private void OnTableImpact(int team, Vector2 point, int kind)

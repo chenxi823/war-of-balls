@@ -11,9 +11,38 @@ namespace Tide
         internal const double GunCellHp = CellHp / 8;
         internal const float ShortTrail = 1.5f, OrbTrail = 5.5f;
         internal const float StormTrail = .52f * 2.8f / StormSpeed;
+        internal const int TrailPeriod = 1 << 22;
+        internal const int TrailMask = TrailPeriod - 1;
         // The renderer reads these very same cells. Low to high: owner + 1 (0 neutral),
         // trail kind, intensity, and the last passage tick. Age affects light only.
         internal readonly uint[] cells = new uint[GridSize * GridSize];
+        int TrailAge(uint stamp) => (tick - (int)(stamp >> 10)) & TrailMask;
+
+        // A 22-bit stamp wraps in a long no-limit lab match. Sweep twice
+        // per period so no expired mark can be mistaken for a brand new one.
+        void ClearExpiredTrails()
+        {
+            const int staleTicks = (int)(StormTrail * 60) + 1;
+            for (int i = 0; i < cells.Length; i++)
+                if ((cells[i] & 56u) != 0 && TrailAge(cells[i]) > staleTicks)
+                    cells[i] &= 7u;
+        }
+        // Only a shot crossing another member's land needs a second colour.
+        // Store 16 two-bit (shooter - owner) offsets per word, keeping the
+        // existing trail type, intensity and full timestamp in each cell.
+        internal uint[] TrailOffsets { get; private set; }
+
+        void SetTrailOffset(int index, uint offset)
+        {
+            if (TrailOffsets == null)
+            {
+                if (offset == 0) return;
+                TrailOffsets = new uint[(cells.Length + 15) / 16];
+            }
+            int shift = (index & 15) * 2;
+            ref uint word = ref TrailOffsets[index >> 4];
+            word = (word & ~(3u << shift)) | (offset << shift);
+        }
         internal int tick;
         readonly int[] _area = new int[5];
         internal bool MapFull => _area[0] == 0;
@@ -59,9 +88,12 @@ namespace Tide
                 return true;
             for (int j = Math.Max(y-1, 0); j <= Math.Min(y+1, GridSize-1); ++j)
             for (int i = Math.Max(x-1, 0); i <= Math.Min(x+1, GridSize-1); ++i)
-                if ((cells[j*GridSize+i] & 7) == s.team + 1) return true;
+                if (FriendlyTile(cells[j*GridSize+i] & 7, s.team)) return true;
             return false;
         }
+
+        bool FriendlyTile(uint owner, int team) => owner == team + 1 ||
+            lab != null && owner != 0 && Allied((int)owner - 1, team);
 
         void LandGun(Shot s, int index, uint stamp, int ink)
         {
@@ -86,15 +118,29 @@ namespace Tide
         void SeedTerritory(BaseState b)
         {
             float r = b.MuzzleRadius * GridSize;
+            if (b.rules != null) r *= b.rules.territory;
             int cx = Mathf.RoundToInt(b.p.x * GridSize), cy = Mathf.RoundToInt(b.p.y * GridSize);
             int reach = Mathf.CeilToInt(r);
-            for (int y = cy - reach; y < cy + reach; ++y)
-            for (int x = cx - reach; x < cx + reach; ++x)
+            for (int y = Math.Max(0, cy - reach); y < Math.Min(GridSize, cy + reach); ++y)
+            for (int x = Math.Max(0, cx - reach); x < Math.Min(GridSize, cx + reach); ++x)
             {
                 float dx = x + .5f - cx, dy = y + .5f - cy;
                 if (dx * dx + dy * dy > r * r) continue;
-                cells[y * GridSize + x] = (uint)(b.team + 1);
-                _area[0]--;
+                int index = y * GridSize + x;
+                uint owner = cells[index] & 7, next = (uint)(b.team + 1);
+                if (lab != null)
+                {
+                    // If enlarged starting regions overlap, the closest core wins.
+                    if (owner != 0)
+                    {
+                        Vector2 delta = new Vector2(x + .5f, y + .5f) - Corners[owner - 1] * GridSize;
+                        if (delta.sqrMagnitude <= dx * dx + dy * dy) continue;
+                    }
+                    TrackOwnership(index, next);
+                    TrackLabTile(index, owner, next);
+                }
+                cells[index] = next;
+                _area[owner]--;
                 _area[b.team + 1]++;
             }
         }
@@ -108,10 +154,27 @@ namespace Tide
         // friendly territory refreshes the thread but never charges it twice.
         bool Visit(int index, Shot s, uint stamp, int strength)
         {
-            uint old = cells[index], owner = old & 7, next = stamp & 7;
+            uint old = cells[index], owner = old & 7, shooter = stamp & 7, next = shooter;
+            if (owner != next && lab != null && FriendlyTile(owner, s.team))
+            {
+                if (strength == 0) return s.energy > 0;
+                // Use the same trail rules as on home ground, without capturing.
+                stamp = (stamp & ~7u) | owner;
+                next = owner;
+            }
             if (owner != next)
             {
                 double cost = s.skill == Skill.Gun ? GunCellHp : CellHp;
+                if (lab != null)
+                {
+                    var rules = lab.teams[s.team];
+                    if (!s.opening) cost = s.skill == Skill.Gun ? rules.gunTileCost : rules.skillTileCost;
+                    if (s.energy >= cost)
+                    {
+                        TrackLabTile(index, owner, next);
+                        if (rules.tileHeal > 0) AddShield(bases[s.team], rules.tileHeal);
+                    }
+                }
                 if (s.energy < cost) { s.energy = 0; return false; }
                 s.energy -= cost;
                 _area[owner]--;
@@ -124,7 +187,7 @@ namespace Tide
             {
                 if (owner == next)
                 {
-                    int age = tick - (int)(old >> 10);
+                    int age = TrailAge(old);
                     int oldKind = (int)((old >> 3) & 7);
                     int previous = (int)((old >> 6) & 15);
                     // Short glints are also drawn separately. They must not cut
@@ -139,6 +202,10 @@ namespace Tide
                 }
                 cells[index] = stamp | (uint)(strength << 6);
             }
+            // A recapture clears the previous colour even on a zero-ink
+            // footprint. A protected long-lived trail keeps its old colour.
+            if (lab != null && (strength > 0 || owner != next))
+                SetTrailOffset(index, (shooter + 4u - next) & 3u);
             return s.energy > 0;
         }
 
@@ -185,7 +252,7 @@ namespace Tide
                     int index = vertical ? u * GridSize + v : v * GridSize + u;
                     int ink = d2 >= (tail+.5f)*(tail+.5f) ? 0 :
                         Math.Min(15, (int)(15 * (tail + .5f - Mathf.Sqrt(d2)) + .5f));
-                    if (s.skill == Skill.Gun && (cells[index] & 7) != (stamp & 7))
+                    if (s.skill == Skill.Gun && !FriendlyTile(cells[index] & 7, s.team))
                     {
                         s.p = Vector2.Lerp(a, b, t) / GridSize;
                         LandGun(s, index, stamp, ink);

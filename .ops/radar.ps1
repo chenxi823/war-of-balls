@@ -1,10 +1,12 @@
-param([string]$File)
+param([string]$File,[ValidateRange(0,3)][int[]]$Teams=@(0,1,2,3))
 $shot = [System.Drawing.Bitmap]::new((Resolve-Path -LiteralPath $File).Path)
 try {
     $scale = [Math]::Min($shot.Width/852, $shot.Height/480)
-    $mid = [int]($shot.Height/2 - $scale*8)
+    # DrawRadarPage uses y=247 on the 852 by 480 reference canvas.
+    $mid = [int]($shot.Height/2 + $scale*7)
     $passed=0
-    foreach ($pos in 114,322,530,738) {
+    foreach ($team in $Teams) {
+        $pos=114+208*$team
         $col=[int]($shot.Width/2 + ($pos-426)*$scale)
         $tinted=0
         foreach ($x in ($col-3)..($col+3)) {
@@ -16,5 +18,5 @@ try {
         Write-Output "Radar ($col,$mid) $tinted/49 colored samples"
         if ($tinted -ge 20) {$passed++}
     }
-    if ($passed -lt 4) { throw "$passed/4 radar centers filled" }
+    if ($passed -lt $Teams.Count) { throw "$passed/$($Teams.Count) radar centers filled" }
 } finally { $shot.Dispose() }

@@ -9,6 +9,8 @@ int _Size, _Tick, _Stride, _Collecting;
 float4 _TrailSeconds;
 float4 _Guards[4], _Targets[4];
 StructuredBuffer<uint> _Cells;
+StructuredBuffer<uint> _TrailOffsets;
+int _HasTrailOffsets;
 Texture2D<float4> _Coverage;
 SamplerState sampler_Coverage;
 Texture2D<float4> _Sky;
@@ -330,12 +332,31 @@ float Thread(uint cell)
     return ((cell >> 6) & 15u) / 15.0;
 }
 
-float StormNeighbour(int2 p, uint team, inout float youngest)
+// Territory.cs stores the low 22 bits of the last passage tick.
+float TrailAge(uint cell)
 {
-    uint cell = _Cells[clamp(p.y,0,_Size-1)*_Size+clamp(p.x,0,_Size-1)];
-    if ((cell & 63u) != (team | 16u)) return 0;
-    youngest = min(youngest, max(0,_Tick-(int)(cell >> 10)) / 60.0);
-    return Thread(cell);
+    return (((uint)_Tick - (cell >> 10)) & 0x3fffffu) / 60.0;
+}
+
+uint TrailTeam(uint index, uint owner)
+{
+    if (_HasTrailOffsets == 0) return owner;
+    uint offset = (_TrailOffsets[index >> 4u] >> (2u * (index & 15u))) & 3u;
+    return ((owner - 1u + offset) & 3u) + 1u;
+}
+
+void StormNeighbour(int2 p, uint owner, inout float youngest, inout float ink, inout uint shooter)
+{
+    uint index = clamp(p.y,0,_Size-1)*_Size+clamp(p.x,0,_Size-1);
+    uint cell = _Cells[index];
+    if ((cell & 63u) != (owner | 16u)) return;
+    youngest = min(youngest, TrailAge(cell));
+    float fringe = Thread(cell) * .87;
+    if (fringe > ink)
+    {
+        ink = fringe;
+        shooter = TrailTeam(index,owner);
+    }
 }
 
 [numthreads(8,8,1)]
@@ -349,21 +370,23 @@ void Render(uint3 id : SV_DispatchThreadID)
     uint field;
     float3 col = Territory(pos,field,tint,rim);
     col += Sky(pos,tint,rim);
-    uint cell = _Cells[p.y * _Size + p.x];
+    uint index = p.y * _Size + p.x;
+    uint cell = _Cells[index];
     uint owner = cell & 7u, kind = (cell >> 3) & 7u;
-    float3 dye = Pigment(Channel(owner));
-    float age = max(0,_Tick-(int)(cell >> 10)) / 60.0;
+    uint shooter = kind == 0u ? owner : TrailTeam(index,owner);
+    float3 dye = Pigment(Channel(shooter));
+    float age = TrailAge(cell);
     float ink = Thread(cell);
     if (owner != 0 && (kind == 2u || kind == 0u))
     {
         // A subpixel fringe widens the luminous thread. Take the sample's
         // own timestamp, and clip it where a different team has captured.
         if (kind == 0u) age = 100;
-        float nearby = StormNeighbour(p+int2(1,0),owner,age);
-        nearby = max(nearby,StormNeighbour(p-int2(1,0),owner,age));
-        nearby = max(nearby,StormNeighbour(p+int2(0,1),owner,age));
-        nearby = max(nearby,StormNeighbour(p-int2(0,1),owner,age));
-        ink = max(ink,nearby*.87);
+        StormNeighbour(p+int2(1,0),owner,age,ink,shooter);
+        StormNeighbour(p-int2(1,0),owner,age,ink,shooter);
+        StormNeighbour(p+int2(0,1),owner,age,ink,shooter);
+        StormNeighbour(p-int2(0,1),owner,age,ink,shooter);
+        dye = Pigment(Channel(shooter));
         float t = saturate(age/_TrailSeconds.y);
         float hot = exp(-age*2.1);
         float striation = .5+.5*sin(age*13.4 + pos.y*.021 + pos.x*.024);

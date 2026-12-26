@@ -10,6 +10,8 @@ namespace Tide
         readonly int _openingSeed;
         bool _openingAim;
         float _curl;
+        internal int OpeningLeader { get; private set; } = -1;
+        internal int OpeningTeams { get; private set; }
 
         // A free volley for a full match. Neither the skill ledger nor the
         // random streams used for gun spread, marbles and combat are advanced.
@@ -19,6 +21,11 @@ namespace Tide
             _openingAim = true;
             foreach (var b in bases)
             {
+                if (!b.alive) continue;
+                // One active launcher hosts the shared effects even when
+                // the red corner is disabled in the lab.
+                if (OpeningLeader < 0) OpeningLeader = b.team;
+                OpeningTeams |= 1 << b.team;
                 b.dir = (Nexus - b.p).normalized;
                 var bolt = SpawnShot(b.team, Skill.Snipe, b.p + b.dir * b.MuzzleRadius,
                     b.dir, .011f, SnipeSpeed, float.PositiveInfinity, 1000000);
@@ -84,8 +91,8 @@ namespace Tide
 
         void Scatter(Shot bolt)
         {
-            if (bolt.team == 0)
-                effects?.Impact(BattleEffects.Kind.Convergence, tick, 0, Nexus, Vector2.right);
+            if (bolt.team == OpeningLeader)
+                effects?.Impact(BattleEffects.Kind.Convergence, tick, bolt.team, Nexus, Vector2.right);
             bolt.scattered = true;
             bolt.age = 0;
             // Rotate the same seeded pattern by a quarter turn per team.

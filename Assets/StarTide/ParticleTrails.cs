@@ -10,7 +10,6 @@ namespace Tide
     internal sealed class ParticleTrails : IDisposable
     {
         const int Resolution = 1536;
-        const int SwarmCount = Battle.SwarmCount;
         internal const int History = 37;
         const float TailRatio = .56f;
 
@@ -23,24 +22,34 @@ namespace Tide
         sealed class Swarm
         {
             public Shot owner;
-            public int team, cursor, count;
+            public int team, cursor, count, stride;
             public float lastAge, updated;
-            public readonly bool[] alive = new bool[History * SwarmCount];
+            public bool[] alive;
             public readonly bool[] gathering = new bool[History];
-            public readonly Vector2[] points = new Vector2[History * SwarmCount];
+            public Vector2[] points;
 
             public void Record(Shot s, Battle battle)
             {
                 owner = s;
+                if (stride != s.members.Length)
+                {
+                    stride = s.members.Length;
+                    count = 0;
+                    if (alive == null || alive.Length < History * stride)
+                    {
+                        alive = new bool[History * stride];
+                        points = new Vector2[History * stride];
+                    }
+                }
                 team = s.team;
                 lastAge = s.age;
                 updated = battle.time;
                 cursor = (cursor + 1) % History;
                 count = Mathf.Min(count + 1, History);
                 gathering[cursor] = s.Charging;
-                for (int i = 0; i < SwarmCount; ++i)
+                for (int i = 0; i < stride; ++i)
                 {
-                    int slot = cursor * SwarmCount + i;
+                    int slot = cursor * stride + i;
                     alive[slot] = s.members[i].energy > 0;
                     points[slot] = s.members[i].p;
                 }
@@ -129,6 +138,7 @@ namespace Tide
 
         void DrawSwarm(Swarm swarm, float now)
         {
+            int stride = swarm.stride;
             float elapsed = (now - swarm.updated) * 60f;
             for (int k = swarm.count - 2; k >= 0; --k)
             {
@@ -137,11 +147,11 @@ namespace Tide
                 float opacity = 1f - (elapsed + k) / (History - 1);
                 if (opacity <= 0f) continue;
                 float a = Mathf.Max(0, opacity - 1f / (History - 1));
-                for (int i = 0; i < SwarmCount; ++i)
+                for (int i = 0; i < stride; ++i)
                 {
-                    if (!swarm.alive[newer * SwarmCount + i]) continue;
-                    Vector2 oldPoint = swarm.points[older * SwarmCount + i];
-                    Vector2 newPoint = swarm.points[newer * SwarmCount + i];
+                    if (!swarm.alive[newer * stride + i]) continue;
+                    Vector2 oldPoint = swarm.points[older * stride + i];
+                    Vector2 newPoint = swarm.points[newer * stride + i];
                     if ((newPoint - oldPoint).sqrMagnitude < 1e-10f) continue;
                     // Gathering happens above the field, before ownership changes.
                     float tint = (swarm.gathering[older] ? 8 : 4) + swarm.team + (i % 7) * .09f;
@@ -149,10 +159,10 @@ namespace Tide
                 }
             }
             if (swarm.owner == null) return;
-            for (int i = 0; i < SwarmCount; ++i)
+            for (int i = 0; i < stride; ++i)
             {
-                if (!swarm.alive[swarm.cursor * SwarmCount + i]) continue;
-                Vector2 head = swarm.points[swarm.cursor * SwarmCount + i];
+                if (!swarm.alive[swarm.cursor * stride + i]) continue;
+                Vector2 head = swarm.points[swarm.cursor * stride + i];
                 Add(head, head, 4 + swarm.team + (i % 7) * .09f, -Battle.SnipeRadius, 1, 1);
             }
         }
@@ -236,6 +246,14 @@ namespace Tide
             _props.SetInt("_GridSize", Battle.GridSize);
             if (_count > 0)
             {
+                // Four owner bits per shooter. The same material may be reused
+                // for a normal match immediately after an alliance match.
+                int allies = 0;
+                if (battle.lab != null)
+                    for (int team = 0; team < 4; ++team)
+                    for (int owner = 0; owner < 4; ++owner)
+                        if (battle.Allied(team, owner)) allies |= 1 << (4 * team + owner);
+                _props.SetInt("_TrailAllies", allies);
                 _props.SetBuffer("_Strokes", _gpu);
                 _props.SetBuffer("_Cells", cells);
                 _commands.DrawProcedural(Matrix4x4.identity, _material, 0, MeshTopology.Triangles, 6, _count, _props);

@@ -38,6 +38,7 @@ sysinfo.txt
 !/.ops/play.ps1
 !/.ops/radar.ps1
 !/.ops/test-front.ps1
+!/.ops/test-all.ps1
 
 # IDE & OS
 .vs/

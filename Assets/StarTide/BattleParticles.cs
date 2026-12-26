@@ -196,7 +196,7 @@ namespace Tide
 
         // A quarter of the horizon belongs to each incoming beam. The muzzle,
         // orbit and shrinking focus all follow the actual simulation frame.
-        void Focus(Shot s, Vector2 p, float time)
+        void Focus(Shot s, Vector2 p, float time, bool sharedFocus)
         {
             Vector2 centre = Vector2.one * (.5f * Battle.GridSize);
             Vector2 radial = p - centre;
@@ -207,7 +207,7 @@ namespace Tide
             float charge = Mathf.Clamp01(1 + s.age / s.ChargeDuration);
             float radius = Mathf.Min(102 + 16 * (1-charge), distance * .64f);
             float power = (.32f + .68f * charge) * Mathf.Clamp01(radius / 55);
-            if (s.team == 0)
+            if (sharedFocus)
             {
                 Ring(centre,radius,Plasma,.66f*power,time*3);
                 Ring(centre,radius*1.85f,Fire,.64f*power,DiskTilt,.16f);
@@ -245,7 +245,7 @@ namespace Tide
 
         // A single collision drives the flash, the disk seen nearly edge-on
         // and the expanding, four-colour shock front.
-        void Convergence(Burst b, float age, int seed, int frames)
+        void Convergence(Burst b, float age, int seed, int frames, int teams)
         {
             Vector2 p = b.point;
             float flash = Mathf.Clamp01(1-age/.29f);
@@ -262,6 +262,7 @@ namespace Tide
             }
             for (int team = 0; team < Dye.Length; ++team)
             {
+                if ((teams & (1 << team)) == 0) continue;
                 b.team = team;
                 Vector2 home = Battle.Corners[team] * Battle.GridSize - p;
                 float angle = Mathf.Atan2(home.y,home.x) + (b.tick/60f + age)*2.45f;
@@ -290,7 +291,7 @@ namespace Tide
             }
         }
 
-        void BurstAt(Burst b, int tick)
+        void BurstAt(Burst b, int tick, int openingTeams)
         {
             int frames = tick-b.tick;
             if (b.size <= 0 || frames < 0 || frames >= BattleEffects.History) return;
@@ -303,7 +304,7 @@ namespace Tide
             switch (b.kind)
             {
                 case Kind.Convergence:
-                    Convergence(b,age,seed,frames);
+                    Convergence(b,age,seed,frames,openingTeams);
                     break;
                 case Kind.Strike:
                 case Kind.Breach:
@@ -452,7 +453,7 @@ namespace Tide
                     if (s.opening)
                     {
                         if (s.scattered) { Comets(s,team); continue; }
-                        Focus(s,p,time);
+                        Focus(s,p,time,s.team==battle.OpeningLeader);
                     }
                     if (s.Charging)
                     {
@@ -535,8 +536,8 @@ namespace Tide
             EmitLive(battle);
             if (effects != null)
             {
-                foreach (var burst in effects.major) BurstAt(burst,battle.tick);
-                foreach (var burst in effects.minor) BurstAt(burst,battle.tick);
+                foreach (var burst in effects.major) BurstAt(burst,battle.tick,battle.OpeningTeams);
+                foreach (var burst in effects.minor) BurstAt(burst,battle.tick,battle.OpeningTeams);
             }
             return _count;
         }

@@ -193,6 +193,7 @@ namespace Tide
             for (int i = 0; i < 4; i++)
             {
                 var b = battle.bases[i];
+                if (b.rules?.alliance < 0) continue;
                 float cx = b.p.x * Size, cy = b.p.y * Size;
                 float targetAng = Mathf.Atan2(b.dir.y, b.dir.x) * Mathf.Rad2Deg;
                 _dispShieldA[i] = reset ? (b.alive && b.shield > 0.0 ? 1f : 0f) : Mathf.Lerp(_dispShieldA[i], b.alive && b.shield > 0.0 ? 1f : 0f, k);
@@ -241,15 +242,18 @@ namespace Tide
                 DrawCentered(_disc,cx,cy,7.8f,7.8f,tint);
                 DrawCentered(_disc,cx,cy,3,3,Color.white);
 
-                if (Math.Abs(b.shield - _lastShieldVal[i]) >= 1.0 || (b.shield <= 0.0 && _lastShieldVal[i] > 0.0) || _shieldTxt[i] == null)
+                bool lab = b.rules != null;
+                if (_shieldTxt[i] == null || CounterChanged(b.shield, _lastShieldVal[i], lab))
                 {
                     _lastShieldVal[i] = b.shield;
-                    _shieldTxt[i] = b.shield >= 1e6 && b.shield < 1e8 ? (b.shield/1e6).ToString("0.00")+"M" : FormatCompact(b.shield);
+                    _shieldTxt[i] = lab && b.shield < 1 ? LabRules.Format(b.shield) :
+                        b.shield >= 1e6 && b.shield < 1e8 ? (b.shield/1e6).ToString("0.00")+"M" : FormatCompact(b.shield);
                 }
-                if (Math.Abs(b.ammo - _lastAmmoVal[i]) >= 1.0 || (b.ammo <= 0.0 && _lastAmmoVal[i] > 0.0) || _ammoTxt[i] == null)
+                if (_ammoTxt[i] == null || CounterChanged(b.ammo, _lastAmmoVal[i], lab))
                 {
                     _lastAmmoVal[i] = b.ammo;
-                    _ammoTxt[i] = b.ammo < 1e6 ? b.ammo.ToString("#,0",System.Globalization.CultureInfo.InvariantCulture) : FormatCompact(b.ammo);
+                    _ammoTxt[i] = lab && b.ammo < 1 ? LabRules.Format(b.ammo) :
+                        b.ammo < 1e6 ? b.ammo.ToString("#,0",System.Globalization.CultureInfo.InvariantCulture) : FormatCompact(b.ammo);
                 }
 
                 // An orb can travel back across its own launcher. Keep the pair together
@@ -362,7 +366,7 @@ namespace Tide
                 GUI.matrix = viewport;
                 DrawCentered(_shockTex,x,y,r*2.5f,r*2.5f,WithA(TeamRim[s.team],.61f));
 
-                string label = FormatCompact(s.energy);
+                string label = battle.lab != null && s.energy < 1 ? LabRules.Format(s.energy) : FormatCompact(s.energy);
                 _orbStyle.fontSize = Mathf.Clamp(Mathf.RoundToInt(r*.48f),8,22);
                 _tmpContent.text = label;
                 float width = _orbStyle.CalcSize(_tmpContent).x;
@@ -407,9 +411,14 @@ namespace Tide
         static float Hash(int n) { float s = Mathf.Sin(n * 12.9898f) * 43758.5453f; return s - Mathf.Floor(s); }
         static float Smooth(float e0, float e1, float x) { float t = Mathf.Clamp01((x - e0) / (e1 - e0)); return t * t * (3f - 2f * t); }
 
+        static bool CounterChanged(double value, double previous, bool lab) =>
+            Math.Abs(value - previous) >= 1 || (value <= 0 && previous > 0) ||
+            (lab && value != previous && (value < 1 || previous < 1));
+
         static string FormatCompact(double v)
         {
             if (v <= 0.0) return "0";
+            if (v >= 1e12) return LabRules.Format(v);
             if (v >= 1e9) return (v / 1e9).ToString("0.00") + "B";
             if (v >= 1e6) return v >= 100e6 ? (v / 1e6).ToString("0") + "M" : v >= 10e6 ? (v / 1e6).ToString("0.0") + "M" : (v / 1e6).ToString("0.00") + "M";
             if (v >= 1e3) return v >= 100e3 ? (v / 1e3).ToString("0") + "K" : v >= 10e3 ? (v / 1e3).ToString("0.0") + "K" : (v / 1e3).ToString("0.00") + "K";

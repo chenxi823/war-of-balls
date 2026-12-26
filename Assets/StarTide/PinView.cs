@@ -100,6 +100,8 @@ namespace Tide
         private int _ringCursor;
 
         private readonly Dictionary<double, string> _labelCache = new(128);
+        private readonly double[,] _displayedFactors = new double[3, 4];
+        private readonly string[,] _factorLabels = new string[3, 4];
         private GUIStyle _labelStyle, _skillStyle;
         private static readonly string[] Units = { "", "K", "M", "B", "T" };
         private readonly Font _font;
@@ -196,7 +198,8 @@ namespace Tide
                 GUI.color = Color.white;
                 GUI.DrawTexture(BoardRect, _boardTex);
                 DrawConstellations(time);
-                DrawWindWisps(_windTime, table.WindProgress);
+                if (table.WindVisible) DrawWindWisps(_windTime, table.WindProgress);
+                if (table.InLab) DrawLabSlots(table, savedMatrix);
                 DrawBelt(table);
                 DrawPipeLights(table.pipes);
                 DrawPegs(table.pins, table.flash);
@@ -214,7 +217,7 @@ namespace Tide
                 DrawSparks();
 
                 // 10. Compact values centered on the marbles.
-                DrawBallLabels(table.balls, savedMatrix);
+                DrawBallLabels(table, savedMatrix);
 
                 // 11. Curved glowing energy arcs to arena turrets (only element drawn past x=372).
                 DrawArcs(table, savedMatrix, time);
@@ -539,7 +542,7 @@ namespace Tide
                         GUI.DrawTexture(new Rect(px-size,py-size,2*size,2*size),_starTex);
                     }
                 }
-                if (skill != table.DoubledSkill) continue;
+                if (!table.Highlights(skill)) continue;
                 float gold = Mathf.Sin(Mathf.PI * age / 1.4f) * Intensity;
                 GUI.color = new Color(1,.68f,.2f,gold);
                 GUI.DrawTexture(new Rect(x-30,447,60,25),_glowTex);
@@ -797,20 +800,72 @@ namespace Tide
             GUI.matrix = baseM;
         }
 
-        private void DrawBallLabels(List<Marble> balls, Matrix4x4 baseM)
+        // The normal x2 / x4 / x8 marks are baked into the board. Cover a
+        // changed mark locally, keeping both the original art and the rails.
+        private void DrawLabSlots(PinTable table, Matrix4x4 baseM)
         {
+            foreach (var slot in PinTable.Slots)
+            {
+                int column = slot.multiplier == 2 ? 0 : slot.multiplier == 4 ? 1 : 2;
+                int first = -1, count = 0;
+                bool same = true;
+                for (int t = 0; t < 4; ++t)
+                {
+                    double value = table.ShownFactor(t, slot.multiplier);
+                    if (value != _displayedFactors[column, t] || _factorLabels[column, t] == null)
+                    {
+                        _displayedFactors[column, t] = value;
+                        _factorLabels[column, t] = value < 0 ? "" : "×" +
+                            (value<100000 && Math.Truncate(value)==value ? value.ToString("0",CultureInfo.InvariantCulture) : LabRules.Format(value));
+                    }
+                    if (value < 0) continue;
+                    if (first < 0) first = t;
+                    else if (_displayedFactors[column, first] != value) same = false;
+                    ++count;
+                }
+                if (first < 0 || (same && _displayedFactors[column, first] == slot.multiplier)) continue;
+                if (same) count = 1;
+                float w = slot.Clearance - 1f;
+                float h = count == 1 ? 13f : count * 7.5f;
+                var p = slot.mouth;
+                GUI.color = new Color(.022f, .045f, .108f);
+                GUI.DrawTexture(new Rect(p.x - w*.5f, p.y - h*.5f, w, h), Texture2D.whiteTexture);
+                int row = 0;
+                for (int t = first; t < 4; ++t)
+                {
+                    if (_displayedFactors[column, t] < 0) continue;
+                    _measure.text = _factorLabels[column, t];
+                    Vector2 size = _labelStyle.CalcSize(_measure);
+                    float scale = Mathf.Min(same ? .41f : .24f, (w - 1f) / Mathf.Max(size.x, 1f));
+                    Vector2 pos = p + Vector2.up * ((row++ - (count - 1) * .5f) * 7.5f);
+                    GUI.matrix = baseM * Matrix4x4.TRS(pos, Quaternion.identity, new Vector3(scale, scale, 1f));
+                    GUI.color = same ? Color.Lerp(SlotColor(slot.multiplier), Color.white, .6f) : TeamBright[t];
+                    GUI.Label(new Rect(-.5f * size, size), _measure, _labelStyle);
+                    GUI.matrix = baseM;
+                    if (same) break;
+                }
+            }
+            GUI.color = Color.white;
+        }
+
+        private void DrawBallLabels(PinTable table, Matrix4x4 baseM)
+        {
+            var balls = table.balls;
             if (balls == null || balls.Count == 0) return;
 
             for (int i = 0; i < balls.Count; i++)
             {
                 Marble m = balls[i];
                 if (m == null) continue;
-                string label = FormatCompact(m.value);
+                string label = table.InLab && m.value < 1 ? LabRules.Format(m.value) : FormatCompact(m.value);
                 _measure.text = label;
                 Vector2 size = _labelStyle.CalcSize(_measure);
                 float scale = Mathf.Min(.58f, 1.84f * m.radius / Mathf.Max(1f, size.x));
                 // Match the displayed abbreviations of 2,048 and 1,048,576.
                 if (label == "2K" || label == "1M") scale *= .80f;
+                // Keep long scientific labels readable on fixed-size lab balls.
+                // Ordinary labels use the same transparent fit on both tables.
+                if (table.InLab && label.Length > 4) scale = Mathf.Max(scale, .20f);
                 GUI.matrix = baseM * Matrix4x4.TRS(m.p, Quaternion.identity, new Vector3(scale, scale, 1f));
                 GUI.color = Color.white;
                 GUI.Label(new Rect(-.5f * size, size), _measure, _labelStyle);
@@ -824,7 +879,10 @@ namespace Tide
         {
             const int segments = 12;
             var flights = table.Flights;
-            for (int i = 0; i < flights.Count; ++i)
+            // Long experimental delays can leave hundreds of valid casts in
+            // flight. Sample the visual trails only, keeping every payout.
+            int stride = table.InLab ? Math.Max(1, (flights.Count + 31) / 32) : 1;
+            for (int i = 0; i < flights.Count; i += stride)
             {
                 var flight = flights[i];
                 int team = flight.team;

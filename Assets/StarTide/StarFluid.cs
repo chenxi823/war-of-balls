@@ -12,6 +12,7 @@ namespace Tide
         const int HaloSize = Size / 4, HaloGroups = (HaloSize + 7) / 8;
         readonly ComputeShader _shader;
         readonly ComputeBuffer _cells;
+        ComputeBuffer _trailOffsets;
         readonly Vector4[] _guards = new Vector4[4], _targets = new Vector4[4];
         internal ComputeBuffer Cells => _cells;
         readonly RenderTexture _horizontal, _coverage, _image, _zones, _edgeA, _edgeB;
@@ -71,7 +72,7 @@ namespace Tide
             _shader.SetVectorArray("_Guards", _guards);
             _shader.SetVectorArray("_Targets", _targets);
             _shader.SetInt("_Tick", battle.tick);
-            _shader.SetInt("_Collecting", battle.MapFull && battle.winner < 0 ? 1 : 0);
+            _shader.SetInt("_Collecting", battle.CollectingLights && battle.winner < 0 ? 1 : 0);
             _shader.SetBuffer(_reduce, "_Cells", _cells);
             _shader.SetTexture(_reduce, "_Output", _coverage);
             _shader.Dispatch(_reduce, HaloGroups, HaloGroups, 1);
@@ -99,6 +100,15 @@ namespace Tide
             }
             _shader.SetTexture(_render, "_Sites", src);
             _shader.SetBuffer(_render, "_Cells", _cells);
+            var offsets = battle.TrailOffsets;
+            if (offsets != null)
+            {
+                _trailOffsets ??= new ComputeBuffer(offsets.Length, sizeof(uint), ComputeBufferType.Structured);
+                _trailOffsets.SetData(offsets);
+            }
+            // Unity requires a bound buffer even when the kernel skips reads.
+            _shader.SetInt("_HasTrailOffsets", offsets == null ? 0 : 1);
+            _shader.SetBuffer(_render, "_TrailOffsets", offsets == null ? _cells : _trailOffsets);
             _shader.SetTexture(_render, "_Zones", _zones);
             _shader.SetTexture(_render, "_Output", _image);
             _shader.Dispatch(_render, Groups, Groups, 1);
@@ -117,12 +127,19 @@ namespace Tide
             };
         }
 
+        internal void Reset()
+        {
+            _lastBattle = null;
+            _lastTick = -1;
+        }
+
         public void Dispose()
         {
             if (_disposed) return;
             _disposed = true;
-            _lastBattle = null;
+            Reset();
             _cells.Release();
+            _trailOffsets?.Release();
             DestroyAsset(_horizontal);
             DestroyAsset(_coverage);
             DestroyAsset(_zones);

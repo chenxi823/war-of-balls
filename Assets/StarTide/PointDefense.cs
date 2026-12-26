@@ -88,14 +88,14 @@ namespace Tide
             int code = GuardMap.Code[index] - 1;
             if (code < 0) return;
             int team = code & 3;
-            _intrusions[team].Set(code >> 2, owner != 0 && owner != team + 1);
+            _intrusions[team].Set(code >> 2, owner != 0 && !FriendlyTile(owner, team));
         }
 
         // A large orb can enter the circle while its centre is still outside.
         // Use its surface for distance, but aim straight at its centre.
-        static void ConsiderPellet(Shot shot, BaseState home, ref float nearest, ref Vector2? aim)
+        void ConsiderPellet(Shot shot, BaseState home, ref float nearest, ref Vector2? aim)
         {
-            if (shot.energy <= 0 || shot.team == home.team) return;
+            if (shot.energy <= 0 || Allied(shot.team, home.team)) return;
             float bound = nearest + shot.radius;
             float d2 = (shot.p - home.p).sqrMagnitude;
             if (d2 > bound * bound) return;
@@ -110,6 +110,7 @@ namespace Tide
         Vector2? NearestThreat(BaseState home, out int cell)
         {
             cell = -1;
+            if (home.rules != null && (!home.rules.defense || home.rules.defenseRange <= 0)) return null;
             Vector2? aim = null;
 
             // Resolve orbs first so even a tile under the core cannot pull
@@ -122,13 +123,13 @@ namespace Tide
             nearest = home.DefenseRadius;
             foreach (Shot s in shots)
             {
-                if (s.skill == Skill.Orb || s.team == home.team || s.energy <= 0) continue;
+                if (s.skill == Skill.Orb || Allied(s.team, home.team) || s.energy <= 0) continue;
                 if (s.members == null) ConsiderPellet(s, home, ref nearest, ref aim);
                 else foreach (Shot p in s.members) ConsiderPellet(p, home, ref nearest, ref aim);
             }
             foreach (Wave wave in waves)
             {
-                if (wave.team == home.team || wave.members == null) continue;
+                if (Allied(wave.team, home.team) || wave.members == null) continue;
                 foreach (Shot p in wave.members) ConsiderPellet(p, home, ref nearest, ref aim);
             }
             int rank = _intrusions[home.team].Nearest();
@@ -136,8 +137,10 @@ namespace Tide
             if (rank >= 0 && GuardMap.DistanceSq[rank] <= limit * limit)
             {
                 cell = GuardMap.Tiles[4 * rank + home.team];
-                return new Vector2(cell % GridSize + .5f, cell / GridSize + .5f) / GridSize;
             }
+            else if (lab != null && nearest > BaseState.DefenseRadiusFactor * MaxRimRadius)
+                cell = ExtendedGuardTarget(home, limit * limit);
+            if (cell >= 0) return new Vector2(cell % GridSize + .5f, cell / GridSize + .5f) / GridSize;
             return aim;
         }
 
@@ -151,6 +154,7 @@ namespace Tide
         {
             RefreshDefense(home);
             float step = DegreesPerSecond[home.team] * dt * Mathf.Deg2Rad;
+            if (home.rules != null) step *= home.rules.rotation;
             if (home.defenseAim.HasValue)
             {
                 Vector2 to = home.defenseAim.Value - home.p;

@@ -19,6 +19,7 @@ Shader "Hidden/StarTide/ParticleTrails"
 
             StructuredBuffer<uint> _Cells;
             int _GridSize;
+            int _TrailAllies;
             float _PixelSize;
 
             struct Interpolators
@@ -93,7 +94,12 @@ Shader "Hidden/StarTide/ParticleTrails"
                 {
                     int2 cell = clamp((int2)(i.uv * _GridSize), 0, _GridSize - 1);
                     uint owner = _Cells[cell.y * _GridSize + cell.x] & 7u;
-                    if (owner != 0 && owner != ((uint)i.team & 3u) + 1u) discard;
+                    uint shooter = (uint)i.team & 3u;
+                    if (owner != 0 && owner != shooter + 1u)
+                    {
+                        uint pairBit = 1u << (4u * shooter + owner - 1u);
+                        if (((uint)_TrailAllies & pairBit) == 0u) discard;
+                    }
                 }
                 float lengthAlong = clamp(q.x,0,i.shape.x);
                 float t = lengthAlong/max(1e-8,i.shape.x);

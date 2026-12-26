@@ -271,7 +271,7 @@ namespace Tide
             foreach (var c in _coils) c.seen = false;
             foreach (Shot shot in battle.shots)
             {
-                if (!shot.Charging || (shot.opening && shot.team != 0)) continue;
+                if (!shot.Charging || (shot.opening && shot.team != battle.OpeningLeader)) continue;
                 float rate = speed * Battle.ChargeTime / shot.ChargeDuration;
                 Cue cue = rate <= .75f ? Cue.ChargeHalf : rate <= 1.5f ? Cue.Charge :
                     rate <= 3 ? Cue.ChargeDouble : Cue.ChargeQuad;

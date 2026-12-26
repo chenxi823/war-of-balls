@@ -11,8 +11,8 @@ namespace Tide
         private static readonly Color Mist = new Color(.65f, .77f, .91f);
         private static readonly Color Gold = new Color(1, .84f, .52f);
         private static readonly Color Ink = new Color(.045f, .09f, .17f);
-        private static readonly string[] TitleLabels = { "开始游戏", "自动观战", "玩法说明", "游戏设置", "退出游戏" };
-        private static readonly string[] PauseLabels = { "继续游戏", "游戏设置", "玩法说明", "返回主菜单" };
+        private static readonly string[] TitleLabels = { "开始游戏", "自动观战", "宇宙实验室", "玩法说明", "游戏设置", "退出游戏" };
+        private static readonly string[] PauseLabels = { "继续游戏", "游戏设置", "玩法说明", "返回主菜单", "立即结算实验" };
         private static readonly string[] OptionLabels = { "显示模式", "音乐音量", "音效音量", "开局速度", "粒子特效" };
         private static readonly string[] Rates = { "0.5×", "1×", "2×", "4×" };
 
@@ -160,6 +160,7 @@ namespace Tide
             var bounds = new Rect(-x/scale,-y/scale,Screen.width/scale,Screen.height/scale);
             if (_page == Page.Match)
             {
+                if (LabPlaying && _hudVisible) DrawLabNotice();
                 if (PageAge < .3f) Box(bounds,Fade(Ink, .72f * (1 - PageAge / .3f)));
                 return;
             }
@@ -182,6 +183,7 @@ namespace Tide
                 }
             }
             Box(bounds, new Color(.002f,.013f,.042f,_battle == null?.49f:.71f));
+            if (_page == Page.Lab) { DrawLab(); return; }
             DrawDialog();
         }
 
@@ -268,7 +270,8 @@ namespace Tide
             Box(new Rect(629,top,1,height),Fade(Mist,.31f));
             Spark(426,top,23,Gold);
             string heading = _page switch {
-                Page.Pause => "游戏暂停", Page.Settings => "游戏设置", Page.Guide => "玩法说明",
+                Page.Pause => "游戏暂停", Page.Settings => "游戏设置",
+                Page.Guide => _battle?.lab != null ? "标准玩法" : "玩法说明",
                 Page.Teams => "选择阵营", Page.Leave => "返回主菜单", _ => "退出游戏"
             };
             Word(new Rect(236,top+18,380,36),heading,21,Pearl,true);
@@ -288,8 +291,8 @@ namespace Tide
             switch (_page)
             {
                 case Page.Pause:
-                    Word(new Rect(236,129,380,20),(_player < 0?"自动观战":Sides[_player]+"指挥官")+"     /     种子 "+_seed,10,Mist);
-                    for(int i=0;i<4;i++) RailButton(Row(i),PauseLabels[i],_selection==i);
+                    Word(new Rect(236,129,380,20),(LabPlaying?"宇宙实验室    /    ":"")+(_player < 0?"自动观战":Sides[_player]+"指挥官")+"     /     种子 "+_seed,10,Mist);
+                    for(int i=0;i<Rows;i++) RailButton(Row(i),PauseLabels[i],_selection==i);
                     Word(new Rect(236,361,380,21),"空格  继续游戏       F11  切换全屏",9.5f,Mist);
                     break;
                 case Page.Teams:
@@ -317,6 +320,8 @@ namespace Tide
                     GuideLine(260,"05   复活","每方首次阵亡 2 秒后复活，弹药保留，弹珠重发。\n护盾为重置前球值总和的一半，再次阵亡即淘汰。");
                     GuideLine(294,"06   操作","战场内移动鼠标瞄准，左键锁定敌方，右键解锁。\n移出战场可自动射击。按 1 至 4 调速，Esc 暂停。");
                     RailButton(Row(0),"返回",true);
+                    if (_battle?.lab != null)
+                        Word(new Rect(230,372,392,20),"本局使用宇宙实验室设置，实际规则以所选方案为准",9.5f,Gold);
                     break;
                 case Page.Settings:
                     for(int i=0;i<OptionLabels.Length;i++)

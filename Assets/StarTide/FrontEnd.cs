@@ -5,7 +5,7 @@ namespace Tide
 {
     public sealed partial class TideGame
     {
-        private enum Page { Title, Teams, Guide, Settings, Pause, Leave, Quit, Launch, Match }
+        private enum Page { Title, Teams, Guide, Settings, Pause, Leave, Quit, Launch, Match, Lab }
         private Page _page;
         private int _selection, _hoverRow = -1, _player = -1, _focusTarget = -1;
         private int _music, _effects, _startSpeed, _particles;
@@ -96,7 +96,7 @@ namespace Tide
         }
 
         private int Rows => _page switch {
-            Page.Title => 5, Page.Pause => 4, Page.Settings => OptionLabels.Length+1, Page.Teams => 4,
+            Page.Title => TitleLabels.Length, Page.Pause => LabPlaying ? 5 : 4, Page.Settings => OptionLabels.Length+1, Page.Teams => 4,
             Page.Quit or Page.Leave => 2, _ => 1
         };
 
@@ -104,10 +104,10 @@ namespace Tide
         {
             switch (_page)
             {
-                case Page.Title: return new Rect(69, 197 + i * 43, 199, 35);
+                case Page.Title: return new Rect(69, 190 + i * 41, 199, 34);
                 case Page.Teams: return new Rect(249 + i * 91, 191, 81, 110);
                 case Page.Settings: return new Rect(266, 137 + i * 39, 320, 33);
-                case Page.Pause: return new Rect(313, 168 + i * 47, 226, 36);
+                case Page.Pause: return LabPlaying ? new Rect(313, 155 + i * 40, 226, 33) : new Rect(313, 168 + i * 47, 226, 36);
                 case Page.Quit:
                 case Page.Leave: return new Rect(272 + i * 160, 266, 148, 36);
                 default: return new Rect(336, 337, 180, 33);
@@ -121,11 +121,12 @@ namespace Tide
             {
                 case Page.Title: OpenPage(Page.Quit, 1); break;
                 case Page.Pause: TogglePause(); break;
-                case Page.Quit: OpenPage(Page.Title, 4); break;
+                case Page.Quit: OpenPage(Page.Title, 5); break;
                 case Page.Leave: OpenPage(Page.Pause, 3); break;
                 case Page.Teams: OpenPage(Page.Title); break;
-                case Page.Settings: OpenPage(_battle == null ? Page.Title : Page.Pause, _battle == null ? 3 : 1); break;
-                case Page.Guide: OpenPage(_battle == null ? Page.Title : Page.Pause, 2); break;
+                case Page.Settings: OpenPage(_battle == null ? Page.Title : Page.Pause, _battle == null ? 4 : 1); break;
+                case Page.Guide: OpenPage(_battle == null ? Page.Title : Page.Pause, _battle == null ? 3 : 2); break;
+                case Page.Lab: OpenPage(Page.Title, 2); break;
             }
         }
 
@@ -146,8 +147,9 @@ namespace Tide
                 SetDisplay(Screen.fullScreen, true);
             if (alt && enter) return true;
             if (Input.GetKeyDown(KeyCode.F11)) ToggleFullscreen();
-            if (Input.GetKeyDown(KeyCode.M)) ToggleMute();
+            if (Input.GetKeyDown(KeyCode.M) && _labEdit == null) ToggleMute();
             _pointer = LogicalPointer();
+            if (_page == Page.Lab) { UpdateLab(enter); return true; }
             if (_page == Page.Match) return false;
             if (_page == Page.Launch)
             {
@@ -202,9 +204,10 @@ namespace Tide
                     {
                         case 0: OpenPage(Page.Teams); break;
                         case 1: BeginRound(-1); break;
-                        case 2: OpenPage(Page.Guide); break;
-                        case 3: OpenPage(Page.Settings); break;
-                        case 4: OpenPage(Page.Quit, 1); break;
+                        case 2: OpenLab(); break;
+                        case 3: OpenPage(Page.Guide); break;
+                        case 4: OpenPage(Page.Settings); break;
+                        case 5: OpenPage(Page.Quit, 1); break;
                     }
                     break;
                 case Page.Teams: BeginRound(_selection); break;
@@ -215,6 +218,9 @@ namespace Tide
                         case 1: OpenPage(Page.Settings); break;
                         case 2: OpenPage(Page.Guide); break;
                         case 3: OpenPage(Page.Leave, 1); break;
+                        case 4:
+                            if (LabPlaying) { _battle.FinishLab(); OpenPage(Page.Match); _hudVisible=true; }
+                            break;
                     }
                     break;
                 case Page.Settings:
@@ -232,8 +238,9 @@ namespace Tide
             }
         }
 
-        private void BeginRound(int team)
+        private void BeginRound(int team, LabRules experiment = null)
         {
+            _labSession=experiment;
             _player = team;
             _hudVisible = true;
             OpenPage(Page.Launch);
@@ -272,7 +279,7 @@ namespace Tide
         private void ReturnHome()
         {
             DetachBattle();
-            _results.Reset();
+            _labSession=null;
             _player = -1;
             OpenPage(Page.Title);
         }
@@ -314,7 +321,7 @@ namespace Tide
             {
                 _focusTarget = -1;
                 for (int i = 0; i < 4; i++)
-                    if (i != _player && _battle.bases[i].alive && (p - _battle.bases[i].p).sqrMagnitude < .013f)
+                    if (i != _player && !_battle.Allied(i,_player) && _battle.bases[i].alive && (p - _battle.bases[i].p).sqrMagnitude < .013f)
                     {
                         _focusTarget = i;
                         _sound.MenuSound(true);
